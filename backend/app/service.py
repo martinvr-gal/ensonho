@@ -1,23 +1,32 @@
+from __future__ import annotations
+
 from datetime import UTC, datetime
+import re
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import case, delete, func, select, text, update
 from sqlalchemy.engine import URL
 
 from .config import Settings, get_settings
 from .database import Base, build_session_factory, migrate_sqlite_compatibility
+from .import_parser import parse_candidate
 from .models import (
     HouseTypeRecord,
+    InstagramSourceOwnerRecord,
     ListingImportMediaRecord,
     ListingImportRecord,
+    ListingMediaRecord,
     ListingRecord,
     OfferTypeRecord,
     RoleRecord,
+    RoomRecord,
     RoomTypeRecord,
+    UserRecord,
+    UserRoleRecord,
 )
 from .media_storage import MediaStorageError, SupabaseMediaStorage
-from .schemas import ImportedDraft, ImportedImage, InstagramImportRequest, Listing, ListingCreate
+from .schemas import ImportedDraft, ImportedImage, InstagramImportRequest, InstagramPostLink, Listing, ListingCreate
 
 HOUSE_TYPES = (
     "Detached house / 一戸建て (ikkodate)",
@@ -86,12 +95,176 @@ class ListingService:
                     session.add(RoomTypeRecord(name=name))
             session.commit()
 
-    def list(self) -> list[Listing]:
+    def has_role(self, user_id: str, role: str) -> bool:
         with self._session_factory() as session:
-            records = session.scalars(select(ListingRecord).order_by(ListingRecord.created_at)).all()
-            return [self._to_schema(record) for record in records]
+            return session.scalar(
+                select(UserRoleRecord.user_id)
+                .join(RoleRecord, RoleRecord.id == UserRoleRecord.role_id)
+                .where(UserRoleRecord.user_id == user_id, RoleRecord.name == role)
+            ) is not None
 
-    def create(self, payload: ListingCreate, owner_id: str) -> Listing:
+    def user_name(self, user_id: str) -> str | None:
+        with self._session_factory() as session:
+            return session.scalar(select(UserRecord.name).where(UserRecord.id == user_id))
+
+    def archived_count(self) -> int:
+        with self._session_factory() as session:
+            return session.scalar(select(func.count()).select_from(ListingRecord).where(
+                ListingRecord.status == "archived"
+            ))
+
+    def email_for_username(self, username: str) -> str | None:
+        with self._session_factory() as session:
+            return session.scalar(select(UserRecord.email).where(
+                func.lower(UserRecord.username) == username.lower(), UserRecord.state == "active",
+            ))
+
+    def list(self, media_storage=None, listing_id: str | None = None,
+             owner_id: str | None = None, status: str | None = "published") -> list[Listing]:
+        with self._session_factory() as session:
+            query = select(ListingRecord)
+            if status is not None:
+                query = query.where(ListingRecord.status == status)
+            if owner_id is not None:
+                query = query.where(ListingRecord.owner_id == owner_id)
+            if listing_id is not None:
+                query = query.where(ListingRecord.id == listing_id)
+            records = session.scalars(
+                query.order_by(ListingRecord.created_at.desc())
+            ).all()
+            listings = [self._to_schema(record) for record in records]
+            by_id = {listing.id: listing for listing in listings}
+            media = session.scalars(
+                select(ListingMediaRecord)
+                .where(ListingMediaRecord.listing_id.in_(by_id))
+                .order_by(ListingMediaRecord.listing_id, ListingMediaRecord.position)
+            ).all() if by_id else []
+            if media and media_storage is None:
+                raise InstagramImportConfigurationError("O almacenamento de imaxes non está configurado")
+            for start in range(0, len(media), 100):
+                batch = media[start:start + 100]
+                urls = media_storage.create_signed_urls([item.storage_path for item in batch])
+                for item, url in zip(batch, urls):
+                    by_id[item.listing_id].images.append(
+                        ImportedImage(position=item.position, media_type=item.media_type, url=url)
+                    )
+            return listings
+
+    def edit_owned(self, listing_id: str, owner_id: str, payload: ListingCreate) -> bool:
+        with self._session_factory() as session:
+            record = session.scalar(select(ListingRecord).where(
+                ListingRecord.id == listing_id, ListingRecord.owner_id == owner_id,
+                ListingRecord.status.in_(("published", "archived")),
+            ).with_for_update())
+            if record is None:
+                return False
+            values = payload.model_dump(exclude={"house_type_id"})
+            values["mode"] = payload.mode.value
+            values["prefecture"] = payload.prefecture or ""
+            values["city"] = payload.city or ""
+            values["offer_type_id"] = session.scalar(
+                select(OfferTypeRecord.id).where(OfferTypeRecord.name == payload.mode.value)
+            )
+            values["updated_at"] = datetime.now(UTC)
+            for name, value in values.items():
+                setattr(record, name, value)
+            session.commit()
+            return True
+
+    def change_status(self, listing_id: str, expected: str, target: str, owner_id: str | None = None) -> bool:
+        with self._session_factory() as session:
+            query = update(ListingRecord).where(ListingRecord.id == listing_id, ListingRecord.status == expected)
+            if owner_id is not None:
+                query = query.where(ListingRecord.owner_id == owner_id)
+            result = session.execute(query.values(status=target, updated_at=datetime.now(UTC)))
+            session.commit()
+            return result.rowcount == 1
+
+    def delete_owned(self, listing_id: str, owner_id: str, media_storage=None) -> bool:
+        with self._session_factory() as session:
+            record = session.scalar(select(ListingRecord).where(
+                ListingRecord.id == listing_id, ListingRecord.owner_id == owner_id,
+                ListingRecord.status.in_(("published", "archived")),
+            ).with_for_update())
+            if record is None:
+                return False
+            paths = session.scalars(select(ListingMediaRecord.storage_path).where(
+                ListingMediaRecord.listing_id == listing_id
+            )).all()
+            owned_paths = [path for path in paths if path.startswith(f"{owner_id}/owner/")]
+            if owned_paths:
+                if media_storage is None:
+                    raise InstagramImportConfigurationError("O almacenamento de imaxes non está configurado")
+                media_storage.delete_images(owned_paths)
+            session.execute(update(ListingImportRecord).where(
+                ListingImportRecord.listing_id == listing_id
+            ).values(listing_id=None))
+            session.execute(delete(RoomRecord).where(RoomRecord.listing_id == listing_id))
+            session.execute(delete(ListingMediaRecord).where(ListingMediaRecord.listing_id == listing_id))
+            session.delete(record)
+            session.commit()
+            return True
+
+    def approve_import(self, import_id: str, payload: ListingCreate, admin_id: str) -> Listing | None:
+        with self._session_factory() as session:
+            changed = session.execute(
+                update(ListingImportRecord)
+                .where(ListingImportRecord.id == import_id,
+                       ListingImportRecord.status == "pending_review",
+                       ListingImportRecord.listing_id.is_(None))
+                .values(status="imported")
+            )
+            if changed.rowcount != 1:
+                session.rollback()
+                return None
+            imported = session.get(ListingImportRecord, import_id)
+            offer_type_id = session.scalar(
+                select(OfferTypeRecord.id).where(OfferTypeRecord.name == payload.mode.value)
+            )
+            house_type_id = payload.house_type_id or session.scalar(
+                select(HouseTypeRecord.id).where(HouseTypeRecord.name == "Unclassified")
+            )
+            now = datetime.now(UTC)
+            listing = ListingRecord(
+                id=str(uuid4()), owner_id=imported.source_owner_id or imported.user_id or admin_id,
+                status="published", published_at=now, created_at=now, updated_at=now,
+                prefecture=payload.prefecture or "", city=payload.city or "",
+                mode=payload.mode.value, offer_type_id=offer_type_id, house_type_id=house_type_id,
+                **payload.model_dump(exclude={"mode", "prefecture", "city", "house_type_id"}),
+            )
+            session.add(listing)
+            session.flush()
+            for item in session.scalars(
+                select(ListingImportMediaRecord).where(ListingImportMediaRecord.import_id == import_id)
+            ):
+                session.add(ListingMediaRecord(
+                    id=str(uuid4()), listing_id=listing.id, storage_path=item.storage_path,
+                    media_type=item.media_type, position=item.position, created_at=now,
+                ))
+            imported.listing_id = listing.id
+            session.commit()
+            return self._to_schema(listing)
+
+    def update_import_review(self, import_id: str, action: str) -> bool:
+        expected = "rejected" if action == "restore" else "pending_review"
+        values = {
+            "defer": {"review_deferred_at": datetime.now(UTC)},
+            "reject": {"status": "rejected"},
+            "restore": {"status": "pending_review", "review_deferred_at": None},
+        }[action]
+        with self._session_factory() as session:
+            result = session.execute(
+                update(ListingImportRecord)
+                .where(ListingImportRecord.id == import_id,
+                       ListingImportRecord.status == expected,
+                       ListingImportRecord.listing_id.is_(None))
+                .values(**values)
+            )
+            session.commit()
+            return result.rowcount == 1
+
+    def create(self, payload: ListingCreate, owner_id: str, *, published: bool = False,
+               images: list[str] | None = None) -> Listing:
         with self._session_factory() as session:
             offer_type_id = session.scalar(
                 select(OfferTypeRecord.id).where(OfferTypeRecord.name == payload.mode.value)
@@ -105,6 +278,8 @@ class ListingService:
                 created_at=now,
                 updated_at=now,
                 owner_id=owner_id,
+                status="published" if published else "draft",
+                published_at=now if published else None,
                 prefecture=payload.prefecture or "",
                 city=payload.city or "",
                 mode=payload.mode.value,
@@ -115,9 +290,14 @@ class ListingService:
                 ),
             )
             session.add(record)
+            session.flush()
+            for position, path in enumerate(images or []):
+                session.add(ListingMediaRecord(id=str(uuid4()), listing_id=record.id,
+                    storage_path=path, media_type="image", position=position, created_at=now))
+            session.flush()
+            result = self._to_schema(record)
             session.commit()
-            session.refresh(record)
-            return self._to_schema(record)
+            return result
 
     @staticmethod
     def _to_schema(record: ListingRecord) -> Listing:
@@ -141,6 +321,7 @@ class InstagramImportService:
         self._session_factory = None
         if database_url is not None:
             self._engine, self._session_factory = build_session_factory(database_url)
+            InstagramSourceOwnerRecord.__table__.create(self._engine, checkfirst=True)
             ListingImportRecord.__table__.create(self._engine, checkfirst=True)
             ListingImportMediaRecord.__table__.create(self._engine, checkfirst=True)
             if self._engine.dialect.name == "postgresql":
@@ -148,6 +329,77 @@ class InstagramImportService:
                     connection.execute(
                         text("alter table public.listing_import_media enable row level security")
                     )
+
+    def preview_post_link(self, source: InstagramPostLink) -> ImportedDraft:
+        token = self._settings.instagram_graph_access_token
+        if not token:
+            raise InstagramImportConfigurationError("INSTAGRAM_GRAPH_ACCESS_TOKEN non está configurado")
+        api_root = f"https://graph.facebook.com/{self._settings.instagram_graph_api_version}"
+        headers = {"Authorization": f"Bearer {token}"}
+        fields = ("id,caption,media_type,permalink,timestamp,media_url,thumbnail_url,"
+                  "children{media_type,media_url,thumbnail_url}")
+        try:
+            with httpx.Client(timeout=20, transport=self._transport) as client:
+                accounts = self._get_graph_object(client, f"{api_root}/me/assigned_instagram_accounts",
+                    headers=headers, params={"fields": "id,username", "limit": 100}).get("data", [])
+                if len(accounts) != 1:
+                    raise InstagramImportConfigurationError("Precísase unha única conta de Instagram compartida coa app")
+                account_id = str(accounts[0]["id"])
+                def media_page(cursor, limit, requested_fields):
+                    page = f".limit({limit})" + (f".after({cursor})" if cursor else "")
+                    discovery = self._get_graph_object(client, f"{api_root}/{account_id}", headers=headers,
+                        params={"fields": f"business_discovery.username({source.username})"
+                                          f"{{id,username,media{page}{{{requested_fields}}}}}"}).get("business_discovery")
+                    if not discovery:
+                        raise InstagramPostNotFound("Non se atopou a conta profesional")
+                    return discovery
+
+                def matches(post):
+                    try:
+                        return InstagramPostLink(username=source.username, url=post.get("permalink", "")).url == source.url
+                    except ValueError:
+                        return False
+
+                def next_cursor(media):
+                    cursor = media.get("paging", {}).get("cursors", {}).get("after")
+                    if cursor and (not isinstance(cursor, str) or not re.fullmatch(r"[A-Za-z0-9_=-]{1,1024}", cursor)):
+                        raise InstagramGraphAPIError("Paxinación de Instagram non válida")
+                    return cursor
+
+                cursor = None
+                seen = set()
+                for _ in range(40):
+                    discovery = media_page(cursor, 50, "id,permalink")
+                    media = discovery.get("media", {})
+                    posts = media.get("data", [])
+                    if any(matches(post) for post in posts):
+                        detail_cursor = cursor
+                        for _ in range(5):
+                            detail = media_page(detail_cursor, 10, "id,permalink").get("media", {})
+                            if any(matches(post) for post in detail.get("data", [])):
+                                expanded = media_page(detail_cursor, 10, fields)
+                                match = next((post for post in expanded.get("media", {}).get("data", []) if matches(post)), None)
+                                if match and match.get("id"):
+                                    return self._post_to_draft(str(expanded.get("id", "")), source.username, match, True)
+                                raise InstagramGraphAPIError("A publicación cambiou durante a consulta; inténtao de novo")
+                            next_detail = next_cursor(detail)
+                            if not next_detail or next_detail == detail_cursor:
+                                break
+                            detail_cursor = next_detail
+                        raise InstagramGraphAPIError("A publicación cambiou durante a consulta; inténtao de novo")
+                    if not posts:
+                        raise InstagramPostNotFound("Non se atopou a publicación nesta conta")
+                    cursor = next_cursor(media)
+                    if not cursor:
+                        raise InstagramPostNotFound("Non se atopou a publicación nesta conta")
+                    if cursor in seen:
+                        raise InstagramGraphAPIError("Paxinación de Instagram non válida")
+                    seen.add(cursor)
+                raise InstagramPostNotFound("A publicación non se atopou nas primeiras 2000 publicacións da conta")
+        except httpx.TimeoutException as error:
+            raise InstagramGraphAPIError("Instagram Graph API esgotou o tempo de espera") from error
+        except httpx.RequestError as error:
+            raise InstagramGraphAPIError("Non foi posible conectar con Instagram Graph API") from error
 
     def import_posts(
         self,
@@ -241,26 +493,7 @@ class InstagramImportService:
             post_id = str(post.get("id", ""))
             if not post_id:
                 continue
-            caption = post.get("caption") or ""
-            title = next((line.strip() for line in caption.splitlines() if line.strip()), "")
-            image_assets = self._image_assets(post)
-            drafts.append(
-                ImportedDraft(
-                    account_id=target_account_id,
-                    account_username=target_username,
-                    source_post_id=post_id,
-                    status="preview" if payload.dry_run else "pending_review",
-                    title=(title or f"Publicación de Instagram {post_id}")[:160],
-                    caption=caption,
-                    media_type=post.get("media_type"),
-                    source_url=post.get("permalink"),
-                    media_url=post.get("media_url") or post.get("thumbnail_url"),
-                    images=[
-                        ImportedImage(position=position, media_type=media_type, url=url)
-                        for position, (url, media_type) in enumerate(image_assets)
-                    ],
-                )
-            )
+            drafts.append(self._post_to_draft(target_account_id, target_username, post, payload.dry_run))
 
         if not payload.dry_run:
             try:
@@ -268,6 +501,27 @@ class InstagramImportService:
             except MediaStorageError as error:
                 raise InstagramGraphAPIError(str(error)) from error
         return account_id, drafts
+
+    def _post_to_draft(self, account_id: str, username: str | None, post: dict, dry_run: bool) -> ImportedDraft:
+        post_id = str(post.get("id", ""))
+        caption = post.get("caption") or ""
+        title = next((line.strip() for line in caption.splitlines() if line.strip()), "")
+        return ImportedDraft(
+                    account_id=account_id,
+                    account_username=username,
+                    source_post_id=post_id,
+                    status="preview" if dry_run else "pending_review",
+                    title=(title or f"Publicación de Instagram {post_id}")[:160],
+                    caption=caption,
+                    suggested=parse_candidate(caption),
+                    media_type=post.get("media_type"),
+                    source_url=post.get("permalink"),
+                    media_url=post.get("media_url") or post.get("thumbnail_url"),
+                    images=[
+                        ImportedImage(position=position, media_type=media_type, url=url)
+                        for position, (url, media_type) in enumerate(self._image_assets(post))
+                    ],
+                )
 
     @staticmethod
     def _image_assets(post: dict) -> list[tuple[str, str]]:
@@ -290,27 +544,53 @@ class InstagramImportService:
                 assets.append((url, asset_type))
         return assets
 
+    def count_review_imports(self) -> dict[str, int]:
+        if self._session_factory is None:
+            raise InstagramImportConfigurationError(
+                "A persistencia das importacións non está configurada"
+            )
+        counts = {"pending_review": 0, "rejected": 0}
+        with self._session_factory() as session:
+            rows = session.execute(
+                select(ListingImportRecord.status, func.count())
+                .where(ListingImportRecord.status.in_(counts))
+                .group_by(ListingImportRecord.status)
+            )
+            for status, count in rows:
+                counts[status] = count
+        return counts
+
     def list_pending_imports(
         self,
-        user_id: str,
+        user_id: str | None,
         account_id: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        status: str = "pending_review",
+        source_owner_id: str | None = None,
     ) -> list[ImportedDraft]:
         if self._session_factory is None:
             raise InstagramImportConfigurationError(
                 "A persistencia das importacións non está configurada"
             )
 
-        query = select(ListingImportRecord).where(
-            ListingImportRecord.user_id == user_id,
-            ListingImportRecord.status == "pending_review",
-        )
+        query = select(ListingImportRecord).where(ListingImportRecord.status == status)
+        if user_id is not None:
+            query = query.where(ListingImportRecord.user_id == user_id)
+        if source_owner_id is not None:
+            query = query.where(ListingImportRecord.source_owner_id == source_owner_id)
         if account_id:
             query = query.where(ListingImportRecord.source_account_id == account_id)
 
         with self._session_factory() as session:
-            records = session.scalars(
-                query.order_by(ListingImportRecord.created_at.desc())
-            ).all()
+            query = query.order_by(
+                case((ListingImportRecord.review_deferred_at.is_(None), 0), else_=1),
+                ListingImportRecord.review_deferred_at.asc(),
+                ListingImportRecord.created_at.desc(), ListingImportRecord.id,
+            )
+            if limit is not None:
+                query = query.limit(limit).offset(offset)
+            records = session.scalars(query).all()
             drafts = []
             for record in records:
                 draft = self._record_to_draft(record)
@@ -323,14 +603,17 @@ class InstagramImportService:
                     raise InstagramImportConfigurationError(
                         "SUPABASE_SERVICE_ROLE_KEY é necesario para xerar URLs das imaxes privadas"
                     )
-                if self._media_storage:
+                if media_records and self._media_storage:
+                    urls = self._media_storage.create_signed_urls(
+                        [media.storage_path for media in media_records]
+                    )
                     draft.images = [
                         ImportedImage(
                             position=media.position,
                             media_type=media.media_type,
-                            url=self._media_storage.create_signed_url(media.storage_path),
+                            url=url,
                         )
-                        for media in media_records
+                        for media, url in zip(media_records, urls)
                     ]
                 drafts.append(draft)
             return drafts
@@ -362,9 +645,13 @@ class InstagramImportService:
                     )
                 )
                 if record is None:
+                    source_owner_id = session.scalar(select(InstagramSourceOwnerRecord.owner_id).where(
+                        InstagramSourceOwnerRecord.source_account_id == draft.account_id,
+                    ))
                     record = ListingImportRecord(
                         id=str(uuid4()),
                         user_id=user_id,
+                        source_owner_id=source_owner_id,
                         source="instagram",
                         source_account_id=draft.account_id,
                         source_post_id=draft.source_post_id,
@@ -443,6 +730,7 @@ class InstagramImportService:
             status=record.status,
             title=(title or f"Publicación de Instagram {record.source_post_id}")[:160],
             caption=caption,
+            suggested=parse_candidate(caption),
             media_type=post.get("media_type"),
             source_url=post.get("permalink"),
             media_url=post.get("media_url") or post.get("thumbnail_url"),
@@ -481,4 +769,8 @@ class InstagramImportConfigurationError(RuntimeError):
 
 
 class InstagramGraphAPIError(RuntimeError):
+    pass
+
+
+class InstagramPostNotFound(RuntimeError):
     pass

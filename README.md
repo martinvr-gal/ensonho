@@ -14,8 +14,8 @@ arrincar sen servizos externos. Para Supabase/PostgreSQL, executa
 `database/schema.sql` no SQL Editor do proxecto Supabase e define `DATABASE_URL`
 no ficheiro `.env`. O schema vincula os perfís con `auth.users` e crea o perfil
 tras un rexistro ou inicio con Google. A configuración do provedor Google
-realízase en Supabase Auth, non na base de datos. A ruta `GET /api/v1/auth/me`
-valida tokens Bearer asinados co `SUPABASE_JWT_SECRET`.
+realízase en Supabase Auth, non na base de datos. A API valida tokens Bearer
+ES256 coas claves públicas de Supabase ou HS256 co `SUPABASE_JWT_SECRET`.
 
 O proxecto Supabase de Ensonho está creado en `West EU (Ireland)` co plan Free.
 `SUPABASE_URL`, `SUPABASE_PROJECT_REF` e o host do pooler están no `.env.example`.
@@ -40,6 +40,30 @@ o pooler de sesión de Supabase na porta 5432.
 O modelo inclúe perfís e roles, catálogos de oferta e tipo de vivenda, vivendas,
 estancias, medios e rexistros de importación con revisión pendente. A localización
 gárdase como texto; latitude e lonxitude non se almacenan nesta versión.
+
+Ao crear un perfil en Supabase asígnaselle automaticamente o rol `client`.
+Para instalar esta regra nunha base xa existente, executa
+`database/migrations/001_default_user_role.sql` no SQL Editor de Supabase.
+A migración tamén asigna `client` aos perfís existentes sen ningún rol; non
+promove usuarios a `admin`. Os roles de aplicación gárdanse en `user_roles` e
+son distintos do rol `authenticated` do token de Supabase. A API usa
+`authenticated` para as operacións xerais existentes; a revisión de
+importacións comproba o rol `admin` en `user_roles` en cada petición.
+
+O rexistro en `/register` permite crear unha conta de cliente ou propietario.
+Os propietarios reciben tamén o rol `owner` e poden indicar o seu usuario de
+Instagram; introducir o nome non verifica que a
+conta lles pertenza. En bases existentes, executa
+`database/migrations/003_user_registration.sql`. A importación por data e a
+conexión/verificación da conta de Instagram aínda non están implementadas;
+ata entón, a importación por lotes queda restrinxida a `admin`.
+Configura `<FRONTEND_URL>/login` nas URL de redirección permitidas de Supabase
+Auth para os correos de confirmación. O acceso está dispoñible en `/login` e
+acepta correo ou nome de usuario de Ensoño; o acceso de administración acepta
+os mesmos identificadores e mantén a sesión independente. En bases existentes
+executa `database/migrations/005_usernames_and_source_owners.sql`; para perfís
+antigos asigna como nome de usuario o nome existente só se é válido e único.
+Os demais seguen podendo acceder por correo.
 
 `house_types` distingue casa independente (`一戸建て`), unidade nun edificio de
 vivendas (`共同住宅`), casa adosada (`長屋建て`) e outros tipos. `Akiya` non é
@@ -82,6 +106,86 @@ npm run dev
 ```
 
 O frontend estará dispoñible en `http://localhost:3000`.
+
+### Acceso e revisión de importacións
+
+En `/admin` accédese coa conta de Supabase dun administrador; esta sesión é
+independente da sesión da web principal. En `/candidates` revísanse as
+importacións pendentes. Só os usuarios co rol `admin` poden consultar ou aprobar
+estes borradores. Ao aprobar un, créase unha vivenda publicada coas imaxes
+almacenadas; `/homes` mostra exclusivamente vivendas publicadas. Revisa os
+datos e os dereitos de uso das imaxes e do texto antes de publicar.
+Os campos suxírense a partir do texto orixinal, tamén para importacións xa
+existentes. Se non se identifica un dato con claridade, queda baleiro; os
+prezos gárdanse na moeda orixinal (JPY, USD ou EUR), sen convertelos ao
+aprobar; cando hai unha conversión aproximada xunto ao prezo en iens,
+priorízase o importe en iens. A modalidade é venda por defecto cando non se detecta outra.
+En bases PostgreSQL existentes executa `database/migrations/004_original_currencies.sql`;
+os importes previos en iens consérvanse. SQLite actualízase ao iniciar a API.
+
+Na cabeceira pode escollerse a moeda de visualización; a preferencia gárdase no
+navegador. `/homes` e a ficha de cada vivenda mostran as conversións aproximadas
+xunto ao prezo orixinal usando os tipos de referencia diarios do BCE. A API
+consulta o BCE en cada petición e a web actualiza os tipos cada minuto; tanto a
+lista como a ficha amosan a data e hora da consulta; na ficha poden consultarse
+coa axuda situada xunto ao prezo. O BCE non fornece
+cotizacións en tempo real: publica referencias normalmente unha vez por día
+laborable. Estes tipos son informativos, non prezos finais. Se o BCE non está
+dispoñible ou os datos teñen máis de sete días, amósase só o importe orixinal
+cun aviso.
+
+O buscador filtra por cidade, prefectura, superficie construída, dormitorios e
+prezo. Os resultados páxinasanse de 10 en 10 por defecto, con opcións de 5 ou 20;
+ao volver da ficha consérvanse os filtros e a páxina. O rango de prezo require
+escoller compra ou aluguer e queda expresado na
+moeda seleccionada ao buscar. Os anuncios sen o dato solicitado non coinciden
+co filtro; se non hai tipos de cambio, só se comparan os prezos na moeda da
+busca e amósase un aviso. A revisión permite comprobar e editar o número de
+dormitorios detectado expresamente; unha distribución como 5LDK non confirma
+por si soa que haxa cinco dormitorios. Nas bases PostgreSQL existentes executa
+`database/migrations/006_listing_bedrooms.sql`.
+Os candidatos móstranse dun en un: pódense pospoñer ao final ou enviar á
+arquivo, desde o que se poden restaurar sen publicalos. En bases existentes
+executa `database/migrations/002_candidate_defer.sql` antes de usar esta cola.
+As contas co rol de propietario teñen «As miñas vivendas» no menú de conta:
+poden editar os seus anuncios publicados ou arquivados, arquivalos, republicalos
+ou eliminalos definitivamente tras confirmación. Os cambios publicados son
+inmediatos. As vivendas arquivadas aparecen tamén no arquivo administrativo,
+onde o administrador pode republicalas. O propietario pode consultar as súas
+importacións rexeitadas. A eliminación borra o anuncio, pero conserva a
+importación e as súas imaxes compartidas como rexistro da fonte.
+Desde «Rexistrar vivenda» o propietario pode publicar directamente e achegar
+ata 10 fotos JPEG, PNG ou WebP de ata 15 MB cada unha e 50 MB en total. As fotos cargadas polo
+propietario elimínanse ao eliminar definitivamente o anuncio.
+Tamén se pode importar unha publicación indicando o enlace e o usuario dunha
+conta profesional de Instagram. Busca ata 2000 publicacións mediante Business
+Discovery; as contas persoais e algunhas contas restrinxidas non son accesibles.
+O propietario debe revisar e editar a proposta e comprobar os dereitos de uso
+antes de publicala. As imaxes accesibles da publicación cópianse a Storage ao
+publicar e poden combinarse con fotos do dispositivo. O acceso depende dos
+permisos e da dispoñibilidade da API de Meta.
+As contas de fontes de Instagram poden asociarse explicitamente a perfís de
+propietario en `instagram_source_owners`, sen alterar quen fixo a importación.
+Esta asociación non verifica a identidade nin a titularidade da vivenda.
+As contas de proba creadas para as fontes existentes usan correos `.invalid`:
+non reciben mensaxes nin poden recuperar o contrasinal por correo; é preciso
+substituír os datos e verificar a identidade antes dun uso real.
+
+Para recuperar o contrasinal, selecciona «Recuperar contrasinal» no acceso ou
+entra en `/recover` e introduce o correo. O enlace recibido abre `/recover`, onde se establece
+o novo contrasinal en Supabase. Configura `FRONTEND_URL` no backend e engade
+`<FRONTEND_URL>/recover` ás URL de redirección permitidas en Supabase Auth.
+En local o valor predeterminado é `http://localhost:3000`: abre o correo no
+mesmo ordenador onde estea a funcionar o frontend. Se a API non está no
+enderezo local predeterminado, configura `NEXT_PUBLIC_API_URL` no frontend e
+axusta `CORS_ORIGINS` no backend. En produción usa HTTPS para ambos servizos.
+O acceso con Google aínda non está implementado.
+
+As páxinas informativas están en `/info/buying`, `/info/costs`, `/info/akiya`,
+`/info/living`, `/info/faq`, `/info/contact` e `/info/about`. As guías inclúen
+fontes e data de consulta; deben revisarse cando cambien as normas. O enderezo
+da páxina de contacto é un exemplo non operativo e a historia do proxecto está
+pendente de completar.
 
 ## Variables de contorno
 

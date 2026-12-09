@@ -6,6 +6,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     JSON,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -31,9 +32,11 @@ class UserRecord(Base):
 
     id = Column(UUIDString(), primary_key=True)
     name = Column(String(120), nullable=False)
+    username = Column(String(30), nullable=True, unique=True)
     surname = Column(String(120), nullable=False, default="")
     email = Column(String(320), nullable=False, unique=True)
     phone_number = Column(String(40), nullable=True)
+    instagram_username = Column(String(30), nullable=True)
     state = Column(String(30), nullable=False, default="active")
     created_at = Column(DateTime(timezone=True), nullable=False)
 
@@ -89,10 +92,15 @@ class ListingRecord(Base):
     house_type_id = Column(ForeignKey("house_types.id"), nullable=False)
     sale_price_jpy = Column(Integer, nullable=True)
     monthly_rent_jpy = Column(Integer, nullable=True)
+    sale_price_amount = Column(Numeric(18, 2), nullable=True)
+    sale_price_currency = Column(String(3), nullable=True)
+    monthly_rent_amount = Column(Numeric(18, 2), nullable=True)
+    monthly_rent_currency = Column(String(3), nullable=True)
     published_at = Column(DateTime(timezone=True), nullable=True)
     construction_year = Column(Integer, nullable=True)
     garage = Column(Boolean, nullable=False, default=False)
     building_size_m2 = Column(Float, nullable=True)
+    bedrooms = Column(Integer, nullable=True)
     land_size_m2 = Column(Float, nullable=True)
     availability_months = Column(Integer, nullable=True)
     storage_size_m2 = Column(Float, nullable=True)
@@ -130,6 +138,7 @@ class ListingImportRecord(Base):
 
     id = Column(UUIDString(), primary_key=True)
     user_id = Column(ForeignKey("user_profiles.id", ondelete="SET NULL"), nullable=True)
+    source_owner_id = Column(ForeignKey("user_profiles.id", ondelete="SET NULL"), nullable=True)
     listing_id = Column(ForeignKey("listings.id", ondelete="SET NULL"), nullable=True)
     source = Column(String(40), nullable=False, default="instagram")
     source_account_id = Column(String(120), nullable=False)
@@ -137,6 +146,13 @@ class ListingImportRecord(Base):
     status = Column(String(30), nullable=False, default="pending_review")
     raw_payload = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False)
+    review_deferred_at = Column(DateTime(timezone=True), nullable=True)
+
+class InstagramSourceOwnerRecord(Base):
+    __tablename__ = "instagram_source_owners"
+
+    source_account_id = Column(String(120), primary_key=True)
+    owner_id = Column(ForeignKey("user_profiles.id", ondelete="CASCADE"), nullable=False)
 
 
 class ListingImportMediaRecord(Base):

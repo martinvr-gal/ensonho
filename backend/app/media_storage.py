@@ -49,6 +49,11 @@ class SupabaseMediaStorage:
 
     def store_image(self, source_url: str, object_path: str) -> tuple[str, str]:
         content, content_type = self._download_image(source_url)
+        self.upload_image(content, content_type, object_path)
+        signed_url = self.create_signed_url(object_path)
+        return object_path, signed_url
+
+    def upload_image(self, content: bytes, content_type: str, object_path: str) -> None:
         escaped_path = quote(object_path, safe="/")
         upload_url = f"{self._base_url}/storage/v1/object/{self._bucket}/{escaped_path}"
         headers = self._headers(content_type)
@@ -61,8 +66,17 @@ class SupabaseMediaStorage:
         except httpx.HTTPError as error:
             raise MediaStorageError("Non foi posible gardar unha imaxe en Supabase Storage") from error
 
-        signed_url = self.create_signed_url(object_path)
-        return object_path, signed_url
+    def delete_images(self, paths: list[str]) -> None:
+        if not paths:
+            return
+        url = f"{self._base_url}/storage/v1/object/{quote(self._bucket, safe='')}"
+        try:
+            with httpx.Client(timeout=30, transport=self._transport) as client:
+                response = client.request("DELETE", url, headers=self._headers("application/json"),
+                                          json={"prefixes": paths})
+                response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise MediaStorageError("Non foi posible eliminar as imaxes almacenadas") from error
 
     def create_signed_url(self, object_path: str) -> str:
         escaped_path = quote(object_path, safe="/")
@@ -83,6 +97,29 @@ class SupabaseMediaStorage:
         if not isinstance(signed_path, str) or not signed_path:
             raise MediaStorageError("Supabase Storage non devolveu unha URL asinada válida")
         return urljoin(f"{self._base_url}/storage/v1/", signed_path.lstrip("/"))
+
+    def create_signed_urls(self, object_paths: list[str]) -> list[str]:
+        if not object_paths:
+            return []
+        url = f"{self._base_url}/storage/v1/object/sign/{quote(self._bucket, safe='')}"
+        try:
+            with httpx.Client(timeout=20, transport=self._transport) as client:
+                response = client.post(
+                    url, headers=self._headers("application/json"),
+                    json={"expiresIn": SIGNED_URL_TTL_SECONDS, "paths": object_paths},
+                )
+                response.raise_for_status()
+                items = response.json()
+            if not isinstance(items, list) or len(items) != len(object_paths):
+                raise ValueError("Invalid signed URLs response")
+            urls = []
+            for item, path in zip(items, object_paths):
+                if item.get("path") != path or item.get("error") or not item.get("signedURL"):
+                    raise ValueError("Missing signed URL")
+                urls.append(urljoin(f"{self._base_url}/storage/v1/", item["signedURL"].lstrip("/")))
+            return urls
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as error:
+            raise MediaStorageError("Non foi posible xerar as URLs das imaxes almacenadas") from error
 
     def _download_image(self, source_url: str) -> tuple[bytes, str]:
         current_url = source_url

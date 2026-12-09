@@ -1,26 +1,38 @@
 import os
+import json
+from io import BytesIO
 
 from fastapi.testclient import TestClient
 import jwt
 import httpx
 import pytest
+from PIL import Image
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy import select
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+from cryptography.hazmat.primitives.asymmetric import ec
 
 # Keep API tests isolated from the live Supabase database configured in .env.
 os.environ["DATABASE_URL"] = "sqlite:///./data/test.db"
 os.environ["SUPABASE_DB_PASSWORD"] = ""
 
 from app.config import Settings, get_settings
+from app import auth
 from app.main import app
 from app import main
 from app.models import (
     HouseTypeRecord,
+    InstagramSourceOwnerRecord,
     ListingImportMediaRecord,
     ListingImportRecord,
+    ListingMediaRecord,
     ListingRecord,
     OfferTypeRecord,
     RoomTypeRecord,
+    RoleRecord,
+    UserRecord,
+    UserRoleRecord,
 )
 from app.schemas import ListingCreate, ListingMode
 from app.media_storage import MediaStorageError, SupabaseMediaStorage
@@ -44,6 +56,13 @@ def access_token(role: str = "authenticated", user_id: str = TEST_USER_ID) -> st
 class FakeMediaStorage:
     def __init__(self) -> None:
         self.uploaded: list[tuple[str, str]] = []
+        self.deleted: list[str] = []
+
+    def upload_image(self, content: bytes, content_type: str, object_path: str) -> None:
+        self.uploaded.append((content_type, object_path))
+
+    def delete_images(self, paths: list[str]) -> None:
+        self.deleted.extend(paths)
 
     def store_image(self, source_url: str, object_path: str) -> tuple[str, str]:
         self.uploaded.append((source_url, object_path))
@@ -51,6 +70,9 @@ class FakeMediaStorage:
 
     def create_signed_url(self, object_path: str) -> str:
         return f"https://storage.example/{object_path}"
+
+    def create_signed_urls(self, object_paths: list[str]) -> list[str]:
+        return [self.create_signed_url(path) for path in object_paths]
 
 
 def test_health() -> None:
@@ -90,7 +112,7 @@ def test_uuid_columns_use_postgres_uuid_and_sqlite_text() -> None:
     assert import_media_id_type.compile(dialect=sqlite.dialect()) == "VARCHAR(36)"
 
 
-def test_create_listing_and_list_it() -> None:
+def test_new_listing_is_not_visible_until_published() -> None:
     payload = {
         "title": "Casa tradicional en Nara",
         "description": "Machiya restaurada preto do centro.",
@@ -110,10 +132,11 @@ def test_create_listing_and_list_it() -> None:
 
     assert created.status_code == 201
     assert created.json()["mode"] == "both"
-    assert any(item["id"] == created.json()["id"] for item in listings.json())
+    assert not any(item["id"] == created.json()["id"] for item in listings.json())
 
 
 def test_instagram_import_defaults_to_preview(monkeypatch) -> None:
+    monkeypatch.setattr(main.listing_service, "has_role", lambda user_id, role: True)
     settings = Settings(instagram_graph_access_token="test-token")
 
     def graph_response(request: httpx.Request) -> httpx.Response:
@@ -147,6 +170,7 @@ def test_instagram_import_defaults_to_preview(monkeypatch) -> None:
 
 
 def test_instagram_import_fetches_recent_account_media(monkeypatch) -> None:
+    monkeypatch.setattr(main.listing_service, "has_role", lambda user_id, role: True)
     settings = Settings(instagram_graph_access_token="test-token")
 
     def graph_response(request: httpx.Request) -> httpx.Response:
@@ -176,6 +200,7 @@ def test_instagram_import_fetches_recent_account_media(monkeypatch) -> None:
 def test_instagram_import_persists_pending_drafts_without_duplicates(
     monkeypatch, tmp_path
 ) -> None:
+    monkeypatch.setattr(main.listing_service, "has_role", lambda user_id, role: True)
     settings = Settings(instagram_graph_access_token="test-token")
     media_storage = FakeMediaStorage()
 
@@ -218,6 +243,10 @@ def test_instagram_import_persists_pending_drafts_without_duplicates(
         database_url=f"sqlite:///{tmp_path / 'instagram-imports.db'}",
         media_storage=media_storage,
     )
+    source_owner_id = str(uuid4())
+    with service._session_factory() as session:
+        session.add(InstagramSourceOwnerRecord(source_account_id="178900001", owner_id=source_owner_id))
+        session.commit()
     monkeypatch.setattr(main, "instagram_service", service)
     headers = {"Authorization": f"Bearer {access_token()}"}
     payload = {"dry_run": False}
@@ -241,6 +270,9 @@ def test_instagram_import_persists_pending_drafts_without_duplicates(
     with service._session_factory() as session:
         stored_media = session.scalars(select(ListingImportMediaRecord)).all()
         assert len(stored_media) == 2
+        imported = session.get(ListingImportRecord, first_draft["import_id"])
+        assert imported.source_owner_id == source_owner_id
+        assert imported.user_id == TEST_USER_ID
 
 
 def test_supabase_storage_uploads_private_image_and_returns_signed_url() -> None:
@@ -277,6 +309,7 @@ def test_supabase_storage_rejects_non_meta_media_host() -> None:
 
 
 def test_instagram_business_discovery_imports_posts_for_five_usernames(monkeypatch) -> None:
+    monkeypatch.setattr(main.listing_service, "has_role", lambda user_id, role: True)
     settings = Settings(instagram_graph_access_token="test-token")
     usernames = [
         "micasajapon",
@@ -352,7 +385,9 @@ def test_listing_survives_a_new_service_instance(tmp_path) -> None:
     created = first_service.create(payload, owner_id=TEST_USER_ID)
     second_service = ListingService(database_url)
 
-    assert [listing.id for listing in second_service.list()] == [created.id]
+    with second_service._session_factory() as session:
+        assert session.get(ListingRecord, created.id) is not None
+    assert second_service.list() == []
 
 
 def test_listing_persists_catalog_relations_and_property_details(tmp_path) -> None:
@@ -409,7 +444,363 @@ def test_current_user_accepts_a_valid_supabase_style_token(monkeypatch) -> None:
         "id": TEST_USER_ID,
         "email": "owner@example.com",
         "role": "authenticated",
+        "name": None,
+        "can_manage_homes": False,
     }
+
+
+def test_current_user_returns_own_profile_name(monkeypatch, tmp_path) -> None:
+    listings = ListingService(f"sqlite:///{tmp_path / 'profile.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=TEST_USER_ID, name="adminex", email="owner@example.com",
+                               surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    response = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_token()}"})
+    assert response.status_code == 200
+    assert response.json()["name"] == "adminex"
+
+
+def test_current_user_verifies_supabase_asymmetric_tokens(monkeypatch) -> None:
+    key = ec.generate_private_key(ec.SECP256R1())
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    issuer = "https://project.example/auth/v1"
+    monkeypatch.setattr(get_settings(), "supabase_url", "https://project.example")
+
+    class FakeJwks:
+        def get_signing_key_from_jwt(self, token):
+            return jwt.PyJWK.from_json(jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))
+
+    monkeypatch.setattr(auth, "jwks_client", lambda url: FakeJwks())
+    claims = {
+        "sub": TEST_USER_ID,
+        "email": "owner@example.com",
+        "role": "authenticated",
+        "iss": issuer,
+        "aud": "authenticated",
+        "exp": datetime.now(UTC) + timedelta(minutes=5),
+    }
+
+    def request(payload, signing_key=key):
+        token = jwt.encode(payload, signing_key, algorithm="ES256", headers={"kid": "test-key"})
+        return client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+
+    assert request(claims).status_code == 200
+    assert request(claims, other_key).status_code == 401
+    assert request({**claims, "iss": "https://other.example/auth/v1"}).status_code == 401
+    assert request({**claims, "aud": "other"}).status_code == 401
+    assert request({**claims, "exp": datetime.now(UTC) - timedelta(minutes=1)}).status_code == 401
+
+
+@pytest.mark.parametrize("price", [
+    {"sale_price_jpy": 2100000},
+    {"sale_price_amount": "12600.50", "sale_price_currency": "USD"},
+])
+def test_admin_review_and_publication(monkeypatch, tmp_path, price) -> None:
+    database_url = f"sqlite:///{tmp_path / 'review.db'}"
+    listings = ListingService(database_url)
+    imports = main.InstagramImportService(
+        settings=Settings(supabase_service_role_key=None),
+        database_url=database_url,
+        media_storage=FakeMediaStorage(),
+    )
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "instagram_service", imports)
+    admin_id = str(uuid4())
+    other_id = str(uuid4())
+    import_id = str(uuid4())
+    with listings._session_factory() as session:
+        for user_id in (admin_id, other_id):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord).where(RoleRecord.name == "admin"))
+        session.add(UserRoleRecord(user_id=admin_id, role_id=role.id))
+        session.add(ListingImportRecord(
+            id=import_id, user_id=admin_id, source_owner_id=other_id, source="instagram", source_account_id="account",
+            source_post_id="post", status="pending_review",
+            raw_payload={"caption": "House for sale\nPrice: ¥2,000,000\n📍 Kyoto City, Kyoto\nBuilt: 1985\nBuilding: 90.5㎡\nLand: 150㎡\nBedrooms: 3", "permalink": "https://example.com/post"},
+            created_at=datetime.now(UTC),
+        ))
+        session.flush()
+        session.add(ListingImportMediaRecord(
+            id=str(uuid4()), import_id=import_id, storage_path="test/path",
+            source_url="https://example.com/image.jpg", media_type="image", position=0,
+            created_at=datetime.now(UTC),
+        ))
+        session.commit()
+
+    url = f"/api/v1/admin/imports/{import_id}/approve"
+    payload = {"title": "Edited home", "description": "Reviewed details", "mode": "sale", "city": "Kyoto",
+               "prefecture": "Kyoto", "location": "Edited location", **price,
+               "construction_year": 1986, "building_size_m2": 91.5, "land_size_m2": 175.5, "bedrooms": 4}
+    admin = {"Authorization": f"Bearer {access_token(user_id=admin_id)}"}
+    forged = jwt.encode(
+        {"sub": other_id, "role": "authenticated", "user_metadata": {"role": "admin"}},
+        TEST_SECRET, algorithm="HS256",
+    )
+    assert client.get("/api/v1/admin/imports").status_code == 401
+    assert client.get("/api/v1/admin/imports", headers={"Authorization": f"Bearer {forged}"}).status_code == 403
+    assert client.get("/api/v1/admin/me", headers={"Authorization": f"Bearer {forged}"}).status_code == 403
+    assert client.get("/api/v1/admin/me", headers=admin).json()["name"] == "Test"
+    assert client.post(url, json=payload, headers={"Authorization": f"Bearer {forged}"}).status_code == 403
+    assert client.get("/api/v1/listings").json() == []
+    assert client.get(f"/api/v1/listings/{uuid4()}").status_code == 404
+    pending = client.get("/api/v1/admin/imports", headers=admin)
+    assert pending.status_code == 200
+    assert client.get("/api/v1/admin/imports/counts", headers=admin).json() == {"pending_review": 1, "rejected": 0}
+    assert pending.json()[0]["images"][0]["url"] == "https://storage.example/test/path"
+    assert pending.json()[0]["suggested"]["sale_price_jpy"] == 2000000
+    assert pending.json()[0]["suggested"]["construction_year"] == 1985
+    assert pending.json()[0]["suggested"]["building_size_m2"] == 90.5
+    assert pending.json()[0]["suggested"]["land_size_m2"] == 150
+    assert pending.json()[0]["suggested"]["bedrooms"] == 3
+    assert pending.json()[0]["suggested"]["description"] == "House"
+
+    approved = client.post(url, json=payload, headers=admin)
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "published"
+    assert client.get("/api/v1/admin/imports/counts", headers=admin).json() == {"pending_review": 0, "rejected": 0}
+    assert client.post(url, json=payload, headers=admin).status_code == 409
+    assert client.get("/api/v1/admin/imports", headers=admin).json() == []
+    public = client.get("/api/v1/listings").json()
+    assert len(public) == 1
+    assert public[0]["id"] == approved.json()["id"]
+    assert client.get(f"/api/v1/listings/{public[0]['id']}").json() == public[0]
+    with listings._session_factory() as session:
+        record = session.get(ListingRecord, public[0]["id"])
+        record.status = "draft"
+        session.commit()
+    assert client.get(f"/api/v1/listings/{public[0]['id']}").status_code == 404
+    with listings._session_factory() as session:
+        record = session.get(ListingRecord, public[0]["id"])
+        record.status = "published"
+        session.commit()
+    assert public[0]["owner_id"] == other_id
+    assert public[0]["images"][0]["url"] == "https://storage.example/test/path"
+    assert public[0]["title"] == "Edited home"
+    assert public[0]["description"] == "Reviewed details"
+    assert public[0]["location"] == "Edited location"
+    if "sale_price_jpy" in price:
+        assert public[0]["sale_price_jpy"] == 2100000
+        assert public[0]["sale_price_currency"] == "JPY"
+        assert float(public[0]["sale_price_amount"]) == 2100000
+    else:
+        assert public[0]["sale_price_jpy"] is None
+        assert public[0]["sale_price_currency"] == "USD"
+        assert public[0]["sale_price_amount"] == "12600.50"
+    assert public[0]["construction_year"] == 1986
+    assert public[0]["building_size_m2"] == 91.5
+    assert public[0]["land_size_m2"] == 175.5
+    assert public[0]["bedrooms"] == 4
+    with listings._session_factory() as session:
+        imported = session.get(ListingImportRecord, import_id)
+        assert imported.status == "imported"
+        assert imported.listing_id == approved.json()["id"]
+        assert len(session.scalars(select(ListingMediaRecord)).all()) == 1
+
+
+def test_candidate_queue_defer_reject_and_restore(monkeypatch, tmp_path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'queue.db'}"
+    listings = ListingService(database_url)
+    imports = main.InstagramImportService(
+        settings=Settings(supabase_service_role_key=None), database_url=database_url,
+    )
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "instagram_service", imports)
+    admin_id = str(uuid4())
+    ids = [str(uuid4()) for _ in range(3)]
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=admin_id, name="Admin", surname="", email="admin@example.test",
+                               state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord).where(RoleRecord.name == "admin"))
+        session.add(UserRoleRecord(user_id=admin_id, role_id=role.id))
+        for index, import_id in enumerate(ids):
+            session.add(ListingImportRecord(
+                id=import_id, user_id=admin_id, source="instagram", source_account_id="account",
+                source_post_id=str(index), status="pending_review", raw_payload={"caption": "House"},
+                created_at=datetime.now(UTC) - timedelta(minutes=index),
+            ))
+        session.commit()
+
+    admin = {"Authorization": f"Bearer {access_token(user_id=admin_id)}"}
+    outsider = {"Authorization": f"Bearer {access_token(user_id=str(uuid4()))}"}
+
+    def queue(status="pending_review"):
+        response = client.get(f"/api/v1/admin/imports?status={status}", headers=admin)
+        assert response.status_code == 200
+        return [item["import_id"] for item in response.json()]
+
+    def counts():
+        response = client.get("/api/v1/admin/imports/counts", headers=admin)
+        assert response.status_code == 200
+        return response.json()
+
+    assert client.get("/api/v1/admin/imports/counts").status_code == 401
+    assert client.get("/api/v1/admin/imports/counts", headers=outsider).status_code == 403
+    assert counts() == {"pending_review": 3, "rejected": 0}
+    assert queue() == ids
+    assert len(client.get("/api/v1/admin/imports?limit=1", headers=admin).json()) == 1
+    assert client.post(f"/api/v1/admin/imports/{ids[0]}/defer", headers=outsider).status_code == 403
+    assert client.get("/api/v1/admin/imports?status=rejected", headers=outsider).status_code == 403
+    assert client.post(f"/api/v1/admin/imports/{ids[0]}/defer", headers=admin).status_code == 200
+    assert counts() == {"pending_review": 3, "rejected": 0}
+    assert queue() == [ids[1], ids[2], ids[0]]
+    assert client.post(f"/api/v1/admin/imports/{ids[1]}/defer", headers=admin).status_code == 200
+    assert queue() == [ids[2], ids[0], ids[1]]
+    assert client.post(f"/api/v1/admin/imports/{ids[2]}/reject", headers=admin).status_code == 200
+    assert counts() == {"pending_review": 2, "rejected": 1}
+    assert queue() == [ids[0], ids[1]]
+    assert queue("rejected") == [ids[2]]
+    assert client.post(f"/api/v1/admin/imports/{ids[2]}/reject", headers=admin).status_code == 409
+    assert client.post(f"/api/v1/admin/imports/{ids[2]}/approve", headers=admin,
+                       json={"title": "House", "mode": "sale"}).status_code == 409
+    assert client.get("/api/v1/listings").json() == []
+    assert client.post(f"/api/v1/admin/imports/{ids[2]}/restore", headers=admin).status_code == 200
+    assert counts() == {"pending_review": 3, "rejected": 0}
+    assert queue() == [ids[2], ids[0], ids[1]]
+    assert queue("rejected") == []
+    assert client.get("/api/v1/listings").json() == []
+    new_service = main.InstagramImportService(settings=Settings(supabase_service_role_key=None),
+                                              database_url=database_url)
+    assert [item.import_id for item in new_service.list_pending_imports(user_id=None)] == [ids[2], ids[0], ids[1]]
+
+
+def test_legacy_sqlite_import_table_gets_defer_column(tmp_path) -> None:
+    from sqlalchemy import create_engine, inspect
+    from app.database import migrate_sqlite_compatibility
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-imports.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("create table listing_imports (id varchar(36) primary key)")
+    migrate_sqlite_compatibility(engine)
+    migrate_sqlite_compatibility(engine)
+    assert "review_deferred_at" in {column["name"] for column in inspect(engine).get_columns("listing_imports")}
+
+
+def test_legacy_sqlite_profile_gets_instagram_column(tmp_path) -> None:
+    from sqlalchemy import create_engine, inspect
+    from app.database import migrate_sqlite_compatibility
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-profiles.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("create table user_profiles (id varchar(36) primary key)")
+    migrate_sqlite_compatibility(engine)
+    migrate_sqlite_compatibility(engine)
+    assert "instagram_username" in {column["name"] for column in inspect(engine).get_columns("user_profiles")}
+
+
+def test_password_auth_proxy_keeps_service_key_on_server(monkeypatch) -> None:
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        if "token?" in url:
+            return httpx.Response(200, json={"access_token": "user-token", "refresh_token": "private-refresh"})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(main.httpx, "request", request)
+    monkeypatch.setattr(main.settings, "supabase_url", "https://auth.example")
+    from pydantic import SecretStr
+    monkeypatch.setattr(main.settings, "supabase_service_role_key", SecretStr("service-secret"))
+    login = client.post("/api/v1/auth/login", json={"email": "user@example.test", "password": "password123"})
+    assert login.status_code == 200
+    assert login.json() == {"access_token": "user-token"}
+    assert client.post("/api/v1/auth/recover", json={"email": "user@example.test"}).status_code == 200
+    assert client.put("/api/v1/auth/password", json={"password": "password123"}).status_code == 401
+    assert client.put("/api/v1/auth/password", json={"password": "password123"},
+                      headers={"Authorization": "Bearer user-token"}).status_code == 200
+    assert calls[-1][2]["headers"]["Authorization"] == "Bearer user-token"
+    assert all(call[2]["headers"]["apikey"] == "service-secret" for call in calls)
+    preflight = client.options("/api/v1/auth/password", headers={
+        "Origin": "http://localhost:3000",
+        "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "authorization,content-type",
+    })
+    assert preflight.status_code == 200
+    assert "PUT" in preflight.headers["access-control-allow-methods"]
+
+
+def test_registration_sends_validated_profile_without_exposing_provider_tokens(monkeypatch) -> None:
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((method, url, kwargs["json"]))
+        return httpx.Response(200, json={"id": str(uuid4()), "access_token": "private-token"})
+
+    monkeypatch.setattr(main.httpx, "request", request)
+    monkeypatch.setattr(main.settings, "supabase_url", "https://auth.example")
+    from pydantic import SecretStr
+    monkeypatch.setattr(main.settings, "supabase_service_role_key", SecretStr("service-secret"))
+    payload = {"name": "  Aki ", "surname": " Sato ", "username": " Aki-Home ", "email": "aki@example.test", "password": "password123",
+               "phone_number": "123", "account_type": "owner", "instagram_username": "@Aki.Homes", "role": "admin"}
+    response = client.post("/api/v1/auth/register", json=payload)
+    assert response.status_code == 200
+    assert response.json() == {"confirmation_required": False}
+    assert "signup?redirect_to=" in calls[0][1]
+    assert calls[0][2]["data"] == {
+        "name": "Aki", "surname": "Sato", "username": "aki-home", "phone_number": "123",
+        "account_type": "owner", "instagram_username": "aki.homes",
+    }
+
+    monkeypatch.setattr(main.httpx, "request", lambda *args, **kwargs: httpx.Response(200, json={"id": str(uuid4())}))
+    assert client.post("/api/v1/auth/register", json={**payload, "account_type": "client",
+                                                       "instagram_username": None}).json() == {"confirmation_required": True}
+    assert client.post("/api/v1/auth/register", json={**payload, "account_type": "admin"}).status_code == 422
+    assert client.post("/api/v1/auth/register", json={**payload, "account_type": "client"}).status_code == 422
+    assert client.post("/api/v1/auth/register", json={**payload, "instagram_username": "not valid!"}).status_code == 422
+    assert client.post("/api/v1/auth/register", json={**payload, "name": "  "}).status_code == 422
+    assert client.post("/api/v1/auth/register", json={**payload, "username": "invalid name"}).status_code == 422
+
+
+def test_login_by_username_resolves_email_without_exposing_it(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'username.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=str(uuid4()), name="Test", username="aki-homes",
+                               email="aki@example.test", surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    calls = []
+
+    def provider(method, path, payload, token=None):
+        calls.append(payload)
+        if payload["email"] == "unknown-login@invalid.invalid":
+            raise main.HTTPException(status_code=400, detail="Non foi posible completar a operación de acceso")
+        return {"access_token": "token"}
+
+    monkeypatch.setattr(main, "supabase_auth_request", provider)
+    response = client.post("/api/v1/auth/login", json={"email": " AKI-HOMES ", "password": "test"})
+    assert response.status_code == 200 and response.json() == {"access_token": "token"}
+    assert calls[-1] == {"email": "aki@example.test", "password": "test"}
+    response = client.post("/api/v1/auth/login", json={"email": "missing", "password": "test"})
+    assert response.status_code == 400
+    assert "aki@example.test" not in response.text
+
+
+def test_import_creation_requires_admin_for_new_public_accounts(monkeypatch, tmp_path) -> None:
+    listings = ListingService(f"sqlite:///{tmp_path / 'registration-access.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    with listings._session_factory() as session:
+        for role_name in ("client", "owner"):
+            user_id = str(uuid4())
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+            session.flush()
+            role = session.scalar(select(RoleRecord).where(RoleRecord.name == role_name))
+            session.add(UserRoleRecord(user_id=user_id, role_id=role.id))
+        session.commit()
+        user_ids = session.scalars(select(UserRecord.id)).all()
+    for user_id in user_ids:
+        assert client.post("/api/v1/imports/instagram", json={},
+                           headers={"Authorization": f"Bearer {access_token(user_id=user_id)}"}).status_code == 403
+
+
+def test_password_recovery_reports_provider_rate_limit(monkeypatch) -> None:
+    monkeypatch.setattr(main.httpx, "request", lambda *args, **kwargs: httpx.Response(429, json={"error_code": "over_email_send_rate_limit"}))
+    monkeypatch.setattr(main.settings, "supabase_url", "https://auth.example")
+    from pydantic import SecretStr
+    monkeypatch.setattr(main.settings, "supabase_service_role_key", SecretStr("service-secret"))
+    response = client.post("/api/v1/auth/recover", json={"email": "user@example.test"})
+    assert response.status_code == 429
 
 
 def test_listing_creation_rejects_a_non_application_role(monkeypatch) -> None:
@@ -426,6 +817,214 @@ def test_listing_creation_rejects_a_non_application_role(monkeypatch) -> None:
     )
 
     assert response.status_code == 403
+
+
+def test_owner_management_is_scoped_and_archives_are_shared_with_admin(monkeypatch, tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'owner.db'}"
+    listings = ListingService(database_url)
+    imports = main.InstagramImportService(settings=Settings(supabase_service_role_key=None),
+        database_url=database_url, media_storage=FakeMediaStorage())
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "instagram_service", imports)
+    owner, other, admin, client_id = [str(uuid4()) for _ in range(4)]
+    import_id, rejected_id, other_rejected = [str(uuid4()) for _ in range(3)]
+    with listings._session_factory() as session:
+        for user_id in (owner, other, admin, client_id):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        roles = {role.name: role.id for role in session.scalars(select(RoleRecord)).all()}
+        session.add_all([UserRoleRecord(user_id=owner, role_id=roles["owner"]),
+                         UserRoleRecord(user_id=other, role_id=roles["owner"]),
+                         UserRoleRecord(user_id=admin, role_id=roles["admin"])])
+        for item, source_owner, state in ((import_id, owner, "pending_review"),
+                                          (rejected_id, owner, "rejected"),
+                                          (other_rejected, other, "rejected")):
+            session.add(ListingImportRecord(id=item, user_id=admin, source_owner_id=source_owner,
+                source="instagram", source_account_id=item, source_post_id=item, status=state,
+                raw_payload={"caption": "Original post"}, created_at=datetime.now(UTC)))
+        session.flush()
+        session.add(ListingImportMediaRecord(
+            id=str(uuid4()), import_id=import_id, storage_path="shared/image",
+            source_url="https://example.com/image.jpg", media_type="image", position=0,
+            created_at=datetime.now(UTC),
+        ))
+        session.commit()
+    payload = {"title": "Owner home", "description": "Original", "mode": "sale", "city": "Kyoto",
+               "sale_price_amount": "120", "sale_price_currency": "USD", "bedrooms": 2, "garage": True}
+    home = listings.approve_import(import_id, ListingCreate(**payload), admin)
+    own = {"Authorization": f"Bearer {access_token(user_id=owner)}"}
+    foreign = {"Authorization": f"Bearer {access_token(user_id=other)}"}
+    admin_headers = {"Authorization": f"Bearer {access_token(user_id=admin)}"}
+    client_headers = {"Authorization": f"Bearer {access_token(user_id=client_id)}"}
+    base = f"/api/v1/owner/listings/{home.id}"
+    assert client.get("/api/v1/owner/listings").status_code == 401
+    assert client.get("/api/v1/owner/listings", headers=client_headers).status_code == 403
+    forged = jwt.encode({"sub": client_id, "role": "authenticated", "user_metadata": {"role": "owner"}},
+                        TEST_SECRET, algorithm="HS256")
+    assert client.get("/api/v1/owner/listings", headers={"Authorization": f"Bearer {forged}"}).status_code == 403
+    assert client.get("/api/v1/auth/me", headers=own).json()["can_manage_homes"] is True
+    assert [item["id"] for item in client.get("/api/v1/owner/listings", headers=own).json()] == [home.id]
+    assert client.get("/api/v1/owner/listings", headers=foreign).json() == []
+    assert [item["import_id"] for item in client.get("/api/v1/owner/rejected", headers=own).json()] == [rejected_id]
+    assert client.put(base, json=payload, headers=foreign).status_code == 404
+    assert client.post(f"{base}/archive", headers=foreign).status_code == 404
+    assert client.delete(base, headers=foreign).status_code == 404
+    payload["title"] = "Updated home"
+    assert client.put(base, json=payload, headers=own).status_code == 200
+    assert client.get(f"/api/v1/listings/{home.id}").json()["title"] == "Updated home"
+    assert client.get(f"/api/v1/listings/{home.id}").json()["images"][0]["url"] == "https://storage.example/shared/image"
+    assert client.post(f"{base}/archive", headers=own).status_code == 200
+    assert client.get(f"/api/v1/listings/{home.id}").status_code == 404
+    assert client.get("/api/v1/admin/archived", headers=own).status_code == 403
+    assert [item["id"] for item in client.get("/api/v1/admin/archived", headers=admin_headers).json()] == [home.id]
+    assert client.get("/api/v1/admin/imports/counts", headers=admin_headers).json()["rejected"] == 3
+    assert client.post(f"/api/v1/admin/archived/{home.id}/restore", headers=admin_headers).status_code == 200
+    assert client.get(f"/api/v1/listings/{home.id}").status_code == 200
+    assert client.post(f"{base}/archive", headers=own).status_code == 200
+    assert client.post(f"{base}/restore", headers=own).status_code == 200
+    assert client.delete(base, headers=own).status_code == 200
+    assert client.get(f"/api/v1/listings/{home.id}").status_code == 404
+    assert client.delete(base, headers=own).status_code == 404
+    with listings._session_factory() as session:
+        assert session.get(ListingImportRecord, import_id).listing_id is None
+        assert len(session.scalars(select(ListingImportMediaRecord).where(
+            ListingImportMediaRecord.import_id == import_id)).all()) == 1
+        assert session.scalars(select(ListingMediaRecord).where(ListingMediaRecord.listing_id == home.id)).all() == []
+
+
+def test_owner_imports_one_instagram_post_before_publishing(monkeypatch, tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'single-instagram.db'}"
+    listings = ListingService(database_url)
+    storage = FakeMediaStorage()
+    requests = []
+    def graph(request):
+        requests.append(request)
+        if request.url.path.endswith("/me/assigned_instagram_accounts"):
+            return httpx.Response(200, json={"data": [{"id": "123"}]})
+        fields = request.url.params["fields"]
+        assert "business_discovery.username(example)" in fields
+        if ".after(" not in fields:
+            return httpx.Response(200, json={"business_discovery": {"id": "456", "media": {
+                "data": [{"id": "1", "permalink": "https://www.instagram.com/p/OTHER/"}],
+                "paging": {"cursors": {"after": "next-page"}},
+            }}})
+        assert '.after(next-page)' in fields
+        return httpx.Response(200, json={"business_discovery": {"id": "456", "media": {"data": [{
+            "id": "2", "permalink": "https://www.instagram.com/p/Match_1/",
+            "caption": "House for sale in Nara\nPrice: ¥1,000,000",
+            "media_type": "IMAGE", "media_url": "https://cdninstagram.com/test.jpg",
+        }]}}})
+    imports = main.InstagramImportService(settings=Settings(instagram_graph_access_token="token",
+        supabase_service_role_key=None), transport=httpx.MockTransport(graph),
+        database_url=database_url, media_storage=storage)
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "instagram_service", imports)
+    owner = str(uuid4())
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=owner, name="Test", email="owner@example.test",
+                               surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord).where(RoleRecord.name == "owner"))
+        session.add(UserRoleRecord(user_id=owner, role_id=role.id))
+        session.commit()
+    headers = {"Authorization": f"Bearer {access_token(user_id=owner)}"}
+    source = {"username": "@Example", "url": "https://www.instagram.com/p/Match_1/?igsh=abc"}
+    preview_url = "/api/v1/owner/instagram-preview"
+    assert client.post(preview_url, json=source).status_code == 401
+    assert client.post(preview_url, json=source, headers={
+        "Authorization": f"Bearer {access_token(user_id=str(uuid4()))}"}).status_code == 403
+    for bad in ("https://instagram.com.evil.test/p/Match_1/", "http://instagram.com/p/Match_1/",
+                "https://instagram.com@evil.test/p/Match_1/", "https://instagram.com/accounts/login/"):
+        assert client.post(preview_url, json={**source, "url": bad}, headers=headers).status_code == 422
+    assert not requests
+    preview = client.post(preview_url, json=source, headers=headers)
+    assert preview.status_code == 200
+    assert preview.json()["source_post_id"] == "2"
+    assert preview.json()["suggested"]["sale_price_amount"] == "1000000"
+    assert len(preview.json()["images"]) == 1
+    assert not storage.uploaded
+    no_match = client.post(preview_url, json={**source, "url": "https://instagram.com/p/missing/"}, headers=headers)
+    assert no_match.status_code == 404
+    payload = {"title": "Reviewed house", "description": "Reviewed", "mode": "sale"}
+    result = client.post("/api/v1/owner/listings", headers=headers, data={
+        "payload": json.dumps(payload), "instagram_source": json.dumps(source),
+    })
+    assert result.status_code == 201
+    public = client.get(f"/api/v1/listings/{result.json()['id']}").json()
+    assert public["title"] == "Reviewed house"
+    assert public["images"][0]["url"] == f"https://storage.example/{storage.uploaded[0][1]}"
+    assert client.delete(f"/api/v1/owner/listings/{result.json()['id']}", headers=headers).status_code == 200
+    assert storage.deleted == [storage.uploaded[0][1]]
+    def fail_store(source_url, path):
+        raise MediaStorageError("storage unavailable")
+    monkeypatch.setattr(storage, "store_image", fail_store)
+    failed = client.post("/api/v1/owner/listings", headers=headers, data={
+        "payload": json.dumps(payload), "instagram_source": json.dumps(source),
+    })
+    assert failed.status_code == 503
+    assert len(storage.deleted) == 2
+    assert client.get("/api/v1/owner/listings", headers=headers).json() == []
+
+
+def test_owner_registration_publishes_photos_and_cleans_up(monkeypatch, tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'registration.db'}"
+    listings = ListingService(database_url)
+    storage = FakeMediaStorage()
+    imports = main.InstagramImportService(settings=Settings(supabase_service_role_key=None),
+        database_url=database_url, media_storage=storage)
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "instagram_service", imports)
+    owner, other = str(uuid4()), str(uuid4())
+    with listings._session_factory() as session:
+        for user_id in (owner, other):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord).where(RoleRecord.name == "owner"))
+        session.add(UserRoleRecord(user_id=owner, role_id=role.id))
+        session.commit()
+    own = {"Authorization": f"Bearer {access_token(user_id=owner)}"}
+    foreign = {"Authorization": f"Bearer {access_token(user_id=other)}"}
+    payload = json.dumps({"title": "New home", "description": "Description", "mode": "sale", "city": "Nara"})
+    image = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(image, format="PNG")
+    file = ("photo.png", image.getvalue(), "image/png")
+    url = "/api/v1/owner/listings"
+    assert client.post(url, data={"payload": payload}, files=[("photos", file)]).status_code == 401
+    assert client.post(url, data={"payload": payload}, files=[("photos", file)], headers=foreign).status_code == 403
+    assert client.post(url, data={"payload": payload}, files=[("photos", ("bad.png", b"no", "image/png"))], headers=own).status_code == 422
+    assert client.post(url, data={"payload": payload}, files=[("photos", ("large.png", b"x" * (15 * 1024 * 1024 + 1), "image/png"))], headers=own).status_code == 422
+    assert client.post(url, data={"payload": payload}, files=[("photos", file)] * 11, headers=own).status_code == 422
+    assert not storage.uploaded
+    response = client.post(url, data={"payload": payload}, files=[("photos", file), ("photos", file)], headers=own)
+    assert response.status_code == 201
+    listing_id = response.json()["id"]
+    public = client.get(f"/api/v1/listings/{listing_id}")
+    assert public.status_code == 200
+    assert [item["url"] for item in public.json()["images"]] == [
+        f"https://storage.example/{path}" for _, path in storage.uploaded
+    ]
+    assert client.delete(f"{url}/{listing_id}", headers=foreign).status_code == 403
+    assert client.delete(f"{url}/{listing_id}", headers=own).status_code == 200
+    assert storage.deleted == [path for _, path in storage.uploaded]
+
+    def fail_upload(content, content_type, path):
+        raise MediaStorageError("upload failed")
+
+    monkeypatch.setattr(storage, "upload_image", fail_upload)
+    response = client.post(url, data={"payload": payload}, files=[("photos", file)], headers=own)
+    assert response.status_code == 503
+    assert len(storage.deleted) == 3
+    assert client.get(url, headers=own).json() == []
+
+    monkeypatch.setattr(storage, "upload_image", lambda content, content_type, path: None)
+    def fail_create(*args, **kwargs):
+        raise RuntimeError("database failed")
+    monkeypatch.setattr(listings, "create", fail_create)
+    with pytest.raises(RuntimeError, match="database failed"):
+        client.post(url, data={"payload": payload}, files=[("photos", file)], headers=own)
+    assert len(storage.deleted) == 4
 
 
 def test_listing_creation_assigns_authenticated_user_as_owner(monkeypatch) -> None:

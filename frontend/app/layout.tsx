@@ -1,15 +1,16 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { SessionProvider } from "./session";
 
 export const metadata: Metadata = {
-  title: "Ensonho | Vivendas xaponesas",
-  description: "Descubre vivendas xaponesas para comprar ou alugar.",
+  title: "Ensoño Xapón | 夢の家",
+  description: "Vivendas xaponesas para comprar ou alugar.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="gl">
-      <body>{children}</body>
+      <body><SessionProvider>{children}</SessionProvider></body>
     </html>
   );
 }

@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str | None = None
     supabase_service_role_key: SecretStr | None = None
     supabase_storage_bucket: str = "instagram-import-media"
+    frontend_url: str = "http://localhost:3000"
     instagram_graph_access_token: str | None = None
     instagram_graph_api_version: str = "v27.0"
 

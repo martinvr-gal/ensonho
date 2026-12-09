@@ -1,4 +1,5 @@
 from typing import Any
+from functools import lru_cache
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -17,10 +18,31 @@ def unauthorized(detail: str) -> HTTPException:
     )
 
 
-def decode_access_token(token: str, secret: str) -> dict[str, Any]:
+@lru_cache(maxsize=4)
+def jwks_client(supabase_url: str) -> jwt.PyJWKClient:
+    return jwt.PyJWKClient(f"{supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json", timeout=10)
+
+
+def decode_access_token(token: str, secret: str | None, supabase_url: str | None = None) -> dict[str, Any]:
     try:
-        claims = jwt.decode(token, secret, algorithms=["HS256"], options={"verify_aud": False})
-    except jwt.InvalidTokenError as error:
+        algorithm = jwt.get_unverified_header(token).get("alg")
+        if algorithm == "HS256" and secret:
+            claims = jwt.decode(token, secret, algorithms=["HS256"], options={"verify_aud": False})
+        elif algorithm == "ES256" and supabase_url:
+            issuer = f"{supabase_url.rstrip('/')}/auth/v1"
+            signing_key = jwks_client(supabase_url).get_signing_key_from_jwt(token)
+            claims = jwt.decode(
+                token, signing_key.key, algorithms=["ES256"], audience="authenticated",
+                issuer=issuer, options={"require": ["exp", "sub", "iss", "aud"]},
+            )
+        else:
+            raise jwt.InvalidAlgorithmError("Unsupported signing algorithm")
+    except jwt.PyJWKClientConnectionError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Non foi posible comprobar as claves de autenticación",
+        ) from error
+    except jwt.PyJWTError as error:
         raise unauthorized("Token de acceso inválido") from error
 
     subject = claims.get("sub")
@@ -35,12 +57,12 @@ def get_current_user(
     settings = get_settings()
     if credentials is None:
         raise unauthorized("Falta o token de acceso")
-    if not settings.supabase_jwt_secret:
+    if not settings.supabase_jwt_secret and not settings.supabase_url:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A autenticación non está configurada no servidor",
         )
-    return decode_access_token(credentials.credentials, settings.supabase_jwt_secret)
+    return decode_access_token(credentials.credentials, settings.supabase_jwt_secret, settings.supabase_url)
 
 
 def get_user_roles(claims: dict[str, Any]) -> set[str]:
