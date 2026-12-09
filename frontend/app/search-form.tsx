@@ -1,18 +1,34 @@
 "use client";
 
-import { type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
+import japan from "@svg-maps/japan";
 import { currencySymbols, useCurrency } from "./currency";
 import { type Locale, supportedLocales } from "./i18n";
 import { parsePagination } from "./search";
+import { PrefectureMap } from "./prefecture-map";
 
 type Content = (typeof supportedLocales)[Locale];
+const prefectures: { id: string; name: string }[] = japan.locations;
 
-export function SearchForm({ content, initialSearch = "" }: {
+export function SearchForm({ content, initialSearch = "", showMap = false }: {
   content: Content;
   initialSearch?: string;
+  showMap?: boolean;
 }) {
   const { currency } = useCurrency();
   const params = new URLSearchParams(initialSearch);
+  const prefectureListId = useId();
+  const formRef = useRef<HTMLFormElement>(null);
+  const prefectureRef = useRef<HTMLInputElement>(null);
+  const [prefecture, setPrefecture] = useState(params.get("prefecture") || "");
+  const suggestions = prefectures.filter((location) => location.name.toLowerCase().startsWith(prefecture.trim().toLowerCase()));
+
+  function searchPrefecture(value: string) {
+    if (!prefectureRef.current || !formRef.current) return;
+    prefectureRef.current.value = value;
+    setPrefecture(value);
+    formRef.current.requestSubmit();
+  }
 
   function clearValidity(event: FormEvent<HTMLFormElement>) {
     const form = event.currentTarget;
@@ -41,10 +57,14 @@ export function SearchForm({ content, initialSearch = "" }: {
     }
   }
 
-  return <form className="search-bar" action="/homes" method="get" onSubmit={validateSearch} onInput={clearValidity}>
+  return <form ref={formRef} className={`search-bar${showMap ? " search-bar--map" : ""}`} action="/homes#resultados" method="get" onSubmit={validateSearch} onInput={clearValidity}>
+    {showMap && <PrefectureMap content={content} selected={prefecture} initialPrefectureView={!!initialSearch && !!params.get("prefecture")} onSelect={searchPrefecture} />}
+    <div className="search-fields">
     {params.get("location") && <label>{content.location}<input name="location" defaultValue={params.get("location") || ""} /></label>}
     <label>{content.city}<input name="city" defaultValue={params.get("city") || ""} /></label>
-    <label>{content.prefecture}<input name="prefecture" defaultValue={params.get("prefecture") || ""} /></label>
+    <label>{content.prefecture}<input ref={prefectureRef} name="prefecture" list={prefectureListId} defaultValue={params.get("prefecture") || ""} onChange={(event) => setPrefecture(event.target.value)} />
+      <datalist id={prefectureListId}>{suggestions.map((location) => <option key={location.id} value={location.name} />)}</datalist>
+    </label>
     <label>{content.mode}<select name="mode" defaultValue={params.get("mode") || "all"}>
       <option value="all">{content.allOffers}</option>
       <option value="sale">{content.buy}</option>
@@ -65,5 +85,6 @@ export function SearchForm({ content, initialSearch = "" }: {
     <input type="hidden" name="price_currency" value={currency} />
     {initialSearch && <input type="hidden" name="per_page" value={parsePagination(params).pageSize} />}
     <button className="button" type="submit">{content.search}</button>
+    </div>
   </form>;
 }

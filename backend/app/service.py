@@ -134,6 +134,22 @@ class ListingService:
             ).all()
             listings = [self._to_schema(record) for record in records]
             by_id = {listing.id: listing for listing in listings}
+            owners = {
+                user_id: (username or name or "").strip() or None
+                for user_id, username, name in session.execute(
+                    select(UserRecord.id, UserRecord.username, UserRecord.name)
+                    .where(UserRecord.id.in_({record.owner_id for record in records}))
+                )
+            } if records else {}
+            unassigned_imports = set(session.scalars(
+                select(ListingImportRecord.listing_id).where(
+                    ListingImportRecord.listing_id.in_(by_id),
+                    ListingImportRecord.source_owner_id.is_(None),
+                )
+            )) if by_id else set()
+            for listing in listings:
+                if listing.id not in unassigned_imports:
+                    listing.seller_name = owners.get(listing.owner_id)
             media = session.scalars(
                 select(ListingMediaRecord)
                 .where(ListingMediaRecord.listing_id.in_(by_id))

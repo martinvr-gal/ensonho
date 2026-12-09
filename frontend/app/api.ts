@@ -4,6 +4,7 @@ import type { Currency } from "./currency";
 export type Image = { position: number; media_type: string; url: string };
 export type HomeListing = {
   id: string;
+  seller_name: string | null;
   status: "draft" | "pending_review" | "published" | "archived";
   title: string;
   description: string;

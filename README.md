@@ -135,7 +135,16 @@ dispoñible ou os datos teñen máis de sete días, amósase só o importe orixi
 cun aviso.
 
 O buscador filtra por cidade, prefectura, superficie construída, dormitorios e
-prezo. Os resultados páxinasanse de 10 en 10 por defecto, con opcións de 5 ou 20;
+prezo. As tarxetas indican o nome de usuario do vendedor (ou o seu nome se non
+ten usuario); cando unha importación non ten propietario identificado, indícase
+que non está dispoñible. O filtro de prefectura ofrece suxestións mentres se escribe. Na portada
+e nos resultados, o mapa permite escoller primeiro unha rexión e despois unha prefectura,
+conservando os demais filtros introducidos. Os resultados mostran a prefectura
+escollida no mapa e a busca desprázase á lista. O mapa procede de
+[@svg-maps/japan](https://github.com/VictorCazanave/svg-maps/tree/master/packages/japan),
+adaptado da obra de [MapSVG](https://mapsvg.com/maps/japan), baixo
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Os resultados páxinasanse de 10 en 10 por defecto, con opcións de 5 ou 20;
 ao volver da ficha consérvanse os filtros e a páxina. O rango de prezo require
 escoller compra ou aluguer e queda expresado na
 moeda seleccionada ao buscar. Os anuncios sen o dato solicitado non coinciden

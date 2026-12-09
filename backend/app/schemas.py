@@ -65,6 +65,7 @@ class ListingCreate(BaseModel):
 class Listing(ListingCreate):
     id: str
     owner_id: str
+    seller_name: str | None = None
     status: str = "draft"
     offer_type_id: int
     published_at: datetime | None = None

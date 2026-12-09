@@ -833,6 +833,7 @@ def test_owner_management_is_scoped_and_archives_are_shared_with_admin(monkeypat
             session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
                                    surname="", state="active", created_at=datetime.now(UTC)))
         session.flush()
+        session.get(UserRecord, owner).username = "seller-account"
         roles = {role.name: role.id for role in session.scalars(select(RoleRecord)).all()}
         session.add_all([UserRoleRecord(user_id=owner, role_id=roles["owner"]),
                          UserRoleRecord(user_id=other, role_id=roles["owner"]),
@@ -873,6 +874,8 @@ def test_owner_management_is_scoped_and_archives_are_shared_with_admin(monkeypat
     payload["title"] = "Updated home"
     assert client.put(base, json=payload, headers=own).status_code == 200
     assert client.get(f"/api/v1/listings/{home.id}").json()["title"] == "Updated home"
+    assert client.get(f"/api/v1/listings/{home.id}").json()["seller_name"] == "seller-account"
+    assert client.get("/api/v1/listings").json()[0]["seller_name"] == "seller-account"
     assert client.get(f"/api/v1/listings/{home.id}").json()["images"][0]["url"] == "https://storage.example/shared/image"
     assert client.post(f"{base}/archive", headers=own).status_code == 200
     assert client.get(f"/api/v1/listings/{home.id}").status_code == 404
@@ -891,6 +894,33 @@ def test_owner_management_is_scoped_and_archives_are_shared_with_admin(monkeypat
         assert len(session.scalars(select(ListingImportMediaRecord).where(
             ListingImportMediaRecord.import_id == import_id)).all()) == 1
         assert session.scalars(select(ListingMediaRecord).where(ListingMediaRecord.listing_id == home.id)).all() == []
+
+
+def test_seller_names_use_profile_and_do_not_misidentify_importer(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'sellers.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    owner, admin = str(uuid4()), str(uuid4())
+    with listings._session_factory() as session:
+        session.add_all([
+            UserRecord(id=owner, name="Aki", username=None, email="owner@example.test", surname="Private",
+                       state="active", created_at=datetime.now(UTC)),
+            UserRecord(id=admin, name="Admin", username="administrator", email="admin@example.test",
+                       surname="", state="active", created_at=datetime.now(UTC)),
+        ])
+        session.commit()
+    payload = ListingCreate(title="Test home", mode="sale")
+    direct = listings.create(payload, owner, published=True)
+    imported = listings.create(payload, admin, published=True)
+    with listings._session_factory() as session:
+        session.add(ListingImportRecord(id=str(uuid4()), user_id=admin, source_owner_id=None,
+            listing_id=imported.id, source="instagram", source_account_id="source",
+            source_post_id="post", status="imported", raw_payload={}, created_at=datetime.now(UTC)))
+        session.commit()
+    public = {item["id"]: item for item in client.get("/api/v1/listings").json()}
+    assert public[direct.id]["seller_name"] == "Aki"
+    assert public[imported.id]["seller_name"] is None
+    assert "email" not in public[direct.id]
+    assert "surname" not in public[direct.id]
 
 
 def test_owner_imports_one_instagram_post_before_publishing(monkeypatch, tmp_path):

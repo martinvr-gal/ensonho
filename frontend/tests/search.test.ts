@@ -5,7 +5,7 @@ import { currencySymbols, formatPrice, listingPrice, type Currency } from "../ap
 import { matchesSearch, parsePagination, parseSearch } from "../app/search";
 
 const home: HomeListing = {
-  id: "1", status: "published", title: "Test", description: "", mode: "both", city: "Kyoto", prefecture: "Kyoto",
+  id: "1", seller_name: "owner", status: "published", title: "Test", description: "", mode: "both", city: "Kyoto", prefecture: "Kyoto",
   location: null, images: [], sale_price_jpy: null, monthly_rent_jpy: null,
   sale_price_amount: "1100", sale_price_currency: "USD",
   monthly_rent_amount: "16000", monthly_rent_currency: "JPY",

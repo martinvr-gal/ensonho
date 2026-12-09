@@ -12,7 +12,7 @@ export default function Home() {
       <p className="eyebrow">{content.eyebrow}</p>
       <h1>{content.heading}</h1>
       <p className="hero-copy">{content.introduction}</p>
-      <SearchForm content={content} />
+      <SearchForm content={content} showMap />
     </section>
   </main>;
 }

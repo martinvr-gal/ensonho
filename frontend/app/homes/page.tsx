@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type HomeListing } from "../api";
 import { Header, useLocale } from "../locale";
 import { currencySymbols, listingPrice, type ExchangeRates, useCurrency } from "../currency";
@@ -17,6 +17,7 @@ export default function HomesPage() {
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState<SearchFilters | null>(() => parseSearch(new URLSearchParams()));
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
+  const scrolledToResults = useRef(false);
 
   useEffect(() => {
     setSearchQuery(window.location.search);
@@ -58,6 +59,16 @@ export default function HomesPage() {
   }, []);
 
   const waitingForPriceRates = priceNeedsRates && !rates && !ratesError;
+  useEffect(() => {
+    if (searchQuery === null || loading || waitingForPriceRates || scrolledToResults.current) return;
+    const params = new URLSearchParams(searchQuery);
+    const filtered = ["location", "city", "prefecture", "min_area", "max_area", "min_bedrooms", "max_bedrooms", "min_price", "max_price"]
+      .some((key) => params.get(key)?.trim()) || (params.get("mode") && params.get("mode") !== "all");
+    if (window.location.hash === "#resultados" || filtered) {
+      scrolledToResults.current = true;
+      document.getElementById("resultados")?.scrollIntoView({ behavior: "instant" });
+    }
+  }, [searchQuery, loading, waitingForPriceRates]);
   const filtered = filters && !waitingForPriceRates
     ? homes.filter((home) => matchesSearch(home, filters, rates))
     : [];
@@ -79,7 +90,8 @@ export default function HomesPage() {
     <Header locale={locale} changeLocale={changeLocale} />
     <section className="content-section">
       <h1 className="page-title">{content.homes}</h1>
-      {searchQuery !== null && <SearchForm key={searchQuery} content={content} initialSearch={searchQuery} />}
+      {searchQuery !== null && <SearchForm key={searchQuery} content={content} initialSearch={searchQuery} showMap />}
+      <div id="resultados" />
       {error && <p role="alert">{content.loadError}</p>}
       {!filters && <p role="alert">{content.invalidSearch}</p>}
       {filters && hasRange(filters.price) && filters.priceCurrency && <p>{content.priceFilterApplied} {currencySymbols[filters.priceCurrency]}.</p>}
@@ -113,6 +125,7 @@ export default function HomesPage() {
             </div>
             <h2><a href={`/homes/${encodeURIComponent(home.id)}${detailQuery}`}>{home.title}</a></h2>
             <p className="card-location">{[home.city, home.prefecture].filter(Boolean).join(", ") || content.notSpecified}</p>
+            <p className="card-seller">{content.seller}: {home.seller_name || content.notSpecified}</p>
             <div className="card-features">
               <span>{content.bedrooms}: {home.bedrooms != null ? home.bedrooms.toLocaleString(locale) : content.notSpecified}</span>
               <span>{content.bathrooms}: {home.bathrooms != null ? home.bathrooms.toLocaleString(locale) : content.notSpecified}</span>
