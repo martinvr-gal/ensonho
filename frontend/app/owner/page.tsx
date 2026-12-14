@@ -79,7 +79,7 @@ export default function OwnerPage() {
           </a>
         </div>}
       </div>
-      {ready && (!session || !session.canManageHomes ? <p>{content.ownerRequired} {!session && <a className="text-link" href="/login">{content.signIn}</a>}</p> : <>
+      {ready && (!session || !session.canManageHomes ? <p>{content.ownerRequired} {!session && <a className="text-link" href={`/login?next=${encodeURIComponent(`/owner${view === "archived" ? "?view=archived" : ""}`)}`}>{content.signIn}</a>}</p> : <>
         {error && <p role="alert">{content.operationError}</p>}
         {message && <p role="status">{message}</p>}
         {!loading && !error && !managed.length && (view === "active" || !rejected.length) && <p>{view === "archived" ? content.emptyTrash : content.ownerEmpty}</p>}

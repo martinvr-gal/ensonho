@@ -42,6 +42,7 @@ estancias, medios e rexistros de importación con revisión pendente. A localiza
 gárdase como texto; latitude e lonxitude non se almacenan nesta versión.
 
 Ao crear un perfil en Supabase asígnaselle automaticamente o rol `client`.
+Nos rexistros de anunciantes este substitúese polo rol interno `owner`.
 Para instalar esta regra nunha base xa existente, executa
 `database/migrations/001_default_user_role.sql` no SQL Editor de Supabase.
 A migración tamén asigna `client` aos perfís existentes sen ningún rol; non
@@ -50,20 +51,29 @@ son distintos do rol `authenticated` do token de Supabase. A API usa
 `authenticated` para as operacións xerais existentes; a revisión de
 importacións comproba o rol `admin` en `user_roles` en cada petición.
 
-O rexistro en `/register` permite crear unha conta de cliente ou propietario.
-Os propietarios reciben tamén o rol `owner` e poden indicar o seu usuario de
+O rexistro en `/register` permite crear unha conta de cliente ou anunciante.
+Os anunciantes reciben o rol `owner` e poden indicar o seu usuario de
 Instagram; introducir o nome non verifica que a
 conta lles pertenza. En bases existentes, executa
 `database/migrations/003_user_registration.sql`. A importación por data e a
 conexión/verificación da conta de Instagram aínda non están implementadas;
 ata entón, a importación por lotes queda restrinxida a `admin`.
+En bases existentes, executa `database/migrations/014_exclusive_advertiser_role.sql`
+para actualizar os roles e os novos rexistros de anunciantes.
 Configura `<FRONTEND_URL>/login` nas URL de redirección permitidas de Supabase
 Auth para os correos de confirmación. O acceso está dispoñible en `/login` e
 acepta correo ou nome de usuario de Ensoño; o acceso de administración acepta
-os mesmos identificadores e mantén a sesión independente. En bases existentes
+os mesmos identificadores e mantén a sesión independente. A sesión da web principal
+compártese entre pestanas abertas, sen gardala permanentemente no navegador.
+En bases existentes
 executa `database/migrations/005_usernames_and_source_owners.sql`; para perfís
 antigos asigna como nome de usuario o nome existente só se é válido e único.
 Os demais seguen podendo acceder por correo.
+
+En «O meu perfil» pódense modificar os datos persoais e o nome de usuario; os
+anunciantes poden editar tamén o Instagram. O correo móstrase sen opción de
+cambialo. O cambio de contrasinal envía unha ligazón de recuperación ao correo actual; tamén
+permite establecer un contrasinal nunha conta creada con Google.
 
 `house_types` distingue casa independente (`一戸建て`), unidade nun edificio de
 vivendas (`共同住宅`), casa adosada (`長屋建て`) e outros tipos. `Akiya` non é
@@ -84,6 +94,48 @@ token. Se xa existía unha SQLite local anterior a este campo, os anuncios
 previos reciben o propietario técnico `legacy` durante a migración automática.
 
 ## Arranque local
+
+### Mensaxería
+
+Unha persoa con conta pode contactar desde unha vivenda publicada cun anunciante
+identificado. Créase unha conversa por comprador e vivenda; as respostas, o
+primeiro contacto e os cambios de estado quedan rexistrados. As dúas
+partes poden consultar a conversa e as mensaxes sen ler desde «Mensaxería» no
+menú de conta. As conversas aparecen en tarxetas e ábrense nunha xanela que se
+pode pechar para volver á lista. A vista actualízase ao entrar ou co botón de actualizar, non en
+tempo real. Só o anunciante pode ver e cambiar o estado da operación: consulta,
+interese formal, negociación, venda pechada ou venda truncada. Negociación abrangue
+desde a primeira oferta ata que se pecha ou se trunca a venda. O estado é unha declaración, non unha proba
+de venda. As conversas consérvanse se se elimina a vivenda.
+O anunciante pode escoller respostas predeterminadas na conversa; estas
+substitúen o texto da mensaxe para revisalo antes de enviar. No menú da conta
+pode personalizar os modelos comúns e crear, editar e eliminar modelos propios.
+Os modelos comúns e propios pódense deshabilitar para ocultalos no chat e volver habilitar sen perder os seus textos.
+Os textos personalizados gárdanse na conta e úsanse tal como foron escritos,
+tamén cando se cambia o idioma da aplicación.
+Ao abrir unha conversa móstranse as dez mensaxes máis recentes; ao desprazarse
+cara arriba cárganse máis. Un botón permite volver ao final da conversa. O contador
+do menú de conta indica cantas conversas teñen mensaxes sen ler.
+Só se marcan como lidas as mensaxes recibidas visibles na conversa.
+
+Non se poden contactar importacións sen propietario identificado. Os avisos por
+correo e os recordatorios aínda non están implementados: cómpre configurar e
+integrar un servizo de correo máis adiante. Non se envían mensaxes nin datos a
+ningún servizo de correo nesta versión.
+
+En PostgreSQL/Supabase executa `database/migrations/007_messaging.sql` antes de
+usar a mensaxería e `database/migrations/008_seller_conversation_status.sql`
+para actualizar os estados. Os estados anteriores de visita, negociación e sen
+interese pasan a consulta; o historial orixinal consérvase. As táboas teñen RLS activada sen acceso directo para clientes:
+o acceso ás conversas realízase a través da API, que verifica os participantes.
+Para engadir os estados de negociación e venda truncada executa tamén
+`database/migrations/013_conversation_additional_statuses.sql`.
+Executa tamén `database/migrations/009_message_templates.sql` e
+`database/migrations/010_default_template_customization.sql` para os modelos, e
+`database/migrations/011_disabled_default_templates.sql` para poder deshabilitar os modelos comúns e
+`database/migrations/012_personal_template_visibility.sql` para os modelos propios.
+Antes dun despregamento real hai que definir as políticas de conservación,
+privacidade, moderación e tratamento das solicitudes de borrado.
 
 ### API
 
@@ -145,7 +197,9 @@ escollida no mapa e a busca desprázase á lista. O mapa procede de
 adaptado da obra de [MapSVG](https://mapsvg.com/maps/japan), baixo
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 Os resultados páxinasanse de 10 en 10 por defecto, con opcións de 5 ou 20;
-ao volver da ficha consérvanse os filtros e a páxina. O rango de prezo require
+ao volver da ficha consérvanse os filtros e a páxina. A última busca válida tamén
+se conserva na lapela ao volver a «Vivendas publicadas» desde outras páxinas;
+unha busca nova substitúea. O rango de prezo require
 escoller compra ou aluguer e queda expresado na
 moeda seleccionada ao buscar. Os anuncios sen o dato solicitado non coinciden
 co filtro; se non hai tipos de cambio, só se comparan os prezos na moeda da
@@ -156,7 +210,7 @@ por si soa que haxa cinco dormitorios. Nas bases PostgreSQL existentes executa
 Os candidatos móstranse dun en un: pódense pospoñer ao final ou enviar á
 arquivo, desde o que se poden restaurar sen publicalos. En bases existentes
 executa `database/migrations/002_candidate_defer.sql` antes de usar esta cola.
-As contas co rol de propietario teñen «As miñas vivendas» no menú de conta:
+As contas co rol de anunciante teñen «As miñas vivendas» no menú de conta:
 poden editar os seus anuncios publicados ou arquivados, arquivalos, republicalos
 ou eliminalos definitivamente tras confirmación. Os cambios publicados son
 inmediatos. As vivendas arquivadas aparecen tamén no arquivo administrativo,
@@ -188,7 +242,22 @@ En local o valor predeterminado é `http://localhost:3000`: abre o correo no
 mesmo ordenador onde estea a funcionar o frontend. Se a API non está no
 enderezo local predeterminado, configura `NEXT_PUBLIC_API_URL` no frontend e
 axusta `CORS_ORIGINS` no backend. En produción usa HTTPS para ambos servizos.
-O acceso con Google aínda non está implementado.
+O acceso con Google usa Supabase Auth con PKCE. En Google Cloud crea un cliente
+OAuth de tipo web, configura a pantalla de consentimento e engade a URL de
+callback de Supabase que aparece no provedor Google do panel de Supabase como
+URI de redirección autorizada. En Supabase Auth activa Google co seu ID e
+segredo, e autoriza `<FRONTEND_URL>/auth/callback` en **URL Configuration**.
+No frontend define `NEXT_PUBLIC_SUPABASE_URL` e `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+coa URL do proxecto e a súa chave pública (anon ou publishable), e recompila.
+Nunca uses a chave service role no frontend. Se Google está en modo de probas,
+engade as contas de proba permitidas na pantalla de consentimento.
+
+Unha primeira entrada con Google crea unha conta cliente mediante o trigger de
+Supabase; non concede o rol de anunciante. As contas existentes conservan os
+seus roles, segundo as regras de vinculación de identidades de Supabase. O fluxo
+debe comezar e rematar na mesma lapela. Os avisos de erros da configuración ou
+da autenticación móstranse no acceso; sen configurar o provedor non se pode
+completar unha proba real con Google.
 
 As páxinas informativas están en `/info/buying`, `/info/costs`, `/info/akiya`,
 `/info/living`, `/info/faq`, `/info/contact` e `/info/about`. As guías inclúen

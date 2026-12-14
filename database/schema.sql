@@ -87,6 +87,61 @@ create table if not exists public.rooms (
     size_m2 numeric(10, 2) check (size_m2 is null or size_m2 > 0)
 );
 
+create table if not exists public.conversations (
+    id uuid primary key,
+    listing_id uuid references public.listings(id) on delete set null,
+    listing_key uuid not null,
+    listing_title varchar(160) not null,
+    buyer_id uuid not null references public.user_profiles(id),
+    seller_id uuid not null references public.user_profiles(id),
+    status varchar(30) not null,
+    created_at timestamptz not null,
+    updated_at timestamptz not null,
+    constraint uq_conversation_listing_buyer unique (listing_key, buyer_id),
+    check (buyer_id <> seller_id),
+    constraint conversations_status_check check (status in ('inquiry', 'formal_interest', 'negotiation', 'closed', 'sale_failed'))
+);
+create table if not exists public.conversation_messages (
+    id uuid primary key,
+    conversation_id uuid not null references public.conversations(id) on delete cascade,
+    sender_id uuid not null references public.user_profiles(id),
+    body text not null,
+    created_at timestamptz not null,
+    read_at timestamptz
+);
+create table if not exists public.conversation_status_history (
+    id uuid primary key,
+    conversation_id uuid not null references public.conversations(id) on delete cascade,
+    changed_by uuid not null references public.user_profiles(id),
+    status varchar(30) not null,
+    created_at timestamptz not null
+);
+create table if not exists public.message_templates (
+    id uuid primary key,
+    owner_id uuid not null references public.user_profiles(id) on delete cascade,
+    default_key varchar(20),
+    title varchar(100) not null,
+    body text not null,
+    enabled boolean not null default true,
+    created_at timestamptz not null,
+    constraint uq_message_template_default unique (owner_id, default_key)
+);
+create index if not exists message_templates_owner_id_idx on public.message_templates (owner_id);
+create table if not exists public.disabled_default_templates (
+    owner_id uuid not null references public.user_profiles(id) on delete cascade,
+    default_key varchar(20) not null,
+    primary key (owner_id, default_key)
+);
+create index if not exists conversations_buyer_idx on public.conversations (buyer_id);
+create index if not exists conversations_seller_idx on public.conversations (seller_id);
+create index if not exists conversation_messages_conversation_idx on public.conversation_messages (conversation_id);
+create index if not exists conversation_status_history_conversation_idx on public.conversation_status_history (conversation_id);
+alter table public.conversations enable row level security;
+alter table public.conversation_messages enable row level security;
+alter table public.conversation_status_history enable row level security;
+alter table public.message_templates enable row level security;
+alter table public.disabled_default_templates enable row level security;
+
 create table if not exists public.listing_media (
     id uuid primary key default gen_random_uuid(),
     listing_id uuid not null references public.listings(id) on delete cascade,
@@ -265,6 +320,9 @@ begin
         end if;
         insert into public.user_roles (user_id, role_id)
         values (new.id, owner_role_id) on conflict do nothing;
+        delete from public.user_roles
+        where user_id = new.id
+          and role_id = (select id from public.roles where name = 'client');
     end if;
     return new;
 end;

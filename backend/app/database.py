@@ -55,6 +55,19 @@ def migrate_sqlite_compatibility(engine) -> None:
         if "source_owner_id" not in import_columns:
             with engine.begin() as connection:
                 connection.execute(text("alter table listing_imports add column source_owner_id varchar(36) references user_profiles(id)"))
+    if "conversations" in inspect(engine).get_table_names():
+        with engine.begin() as connection:
+            connection.execute(text(
+                "update conversations set status = 'inquiry' where status in ('visit', 'not_interested')"
+            ))
+    if "message_templates" in inspect(engine).get_table_names():
+        columns = {column["name"] for column in inspect(engine).get_columns("message_templates")}
+        with engine.begin() as connection:
+            if "default_key" not in columns:
+                connection.execute(text("alter table message_templates add column default_key varchar(20)"))
+            if "enabled" not in columns:
+                connection.execute(text("alter table message_templates add column enabled boolean not null default true"))
+            connection.execute(text("create unique index if not exists uq_message_template_default_idx on message_templates (owner_id, default_key)"))
     if "listings" not in inspect(engine).get_table_names():
         return
 

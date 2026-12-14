@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import type { HomeListing } from "../app/api";
 import { currencySymbols, formatPrice, listingPrice, type Currency } from "../app/currency";
-import { matchesSearch, parsePagination, parseSearch } from "../app/search";
+import { matchesSearch, parsePagination, parseSearch, resolveSearchQuery } from "../app/search";
 
 const home: HomeListing = {
   id: "1", seller_name: "owner", status: "published", title: "Test", description: "", mode: "both", city: "Kyoto", prefecture: "Kyoto",
@@ -13,6 +13,15 @@ const home: HomeListing = {
   garage: false, availability_months: null, storage_size_m2: null, published_at: null,
 };
 const rates = { base: "EUR" as const, date: "2026-11-12", checked_at: "2026-11-12T12:00:00Z", rates: { EUR: 1, USD: 1.1, JPY: 160 } };
+
+test("restores the last valid search only when the URL has no query", () => {
+  const saved = "?prefecture=Kyoto&mode=sale&page=2&per_page=5";
+  assert.equal(resolveSearchQuery("", saved), saved);
+  assert.equal(resolveSearchQuery("?prefecture=&mode=all", saved), "?prefecture=&mode=all");
+  assert.equal(resolveSearchQuery("?mode=invalid", saved), "?mode=invalid");
+  assert.equal(resolveSearchQuery("", "?mode=invalid"), "");
+  assert.equal(resolveSearchQuery("", null), "");
+});
 
 test("combines location, offer, size, bedrooms and converted price with inclusive limits", () => {
   const filters = parseSearch(new URLSearchParams("city=kyoto&prefecture=KYOTO&mode=sale&min_area=100&max_area=100&min_bedrooms=3&max_bedrooms=3&min_price=1000&max_price=1000&price_currency=EUR"));

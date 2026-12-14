@@ -16,6 +16,11 @@ export type SearchFilters = {
 const normalized = (value: string) => value.trim().normalize("NFKC").toLowerCase();
 export const hasRange = (range: Range) => range.min !== null || range.max !== null;
 
+export function resolveSearchQuery(current: string, saved: string | null): string {
+  if (current) return current;
+  return saved && parseSearch(new URLSearchParams(saved)) ? saved : "";
+}
+
 export function parsePagination(params: URLSearchParams) {
   const rawPage = params.get("page") || "";
   const parsedPage = /^\d+$/.test(rawPage) ? Number(rawPage) : 1;

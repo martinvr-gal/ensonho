@@ -15,18 +15,27 @@ from .auth import bearer_scheme, get_current_user, require_roles
 from .config import get_settings
 from .exchange_rates import get_exchange_rates
 from .schemas import (
+    ConversationStart,
+    ConversationStatusChange,
     CurrentUser,
+    DefaultTemplateVisibility,
     ImportedDraft,
     InstagramImportRequest,
     InstagramImportResponse,
     InstagramPostLink,
     Listing,
     ListingCreate,
+    MarkMessagesRead,
+    MessageCreate,
+    MessageTemplate,
     PasswordLogin,
     PasswordRecovery,
     PasswordUpdate,
+    Profile,
+    ProfileUpdate,
     UserRegistration,
 )
+from .messaging import ConversationUnavailable, MessageCursorUnavailable, MessagingService
 from .media_storage import MAX_IMAGE_BYTES, MediaStorageError
 from .service import (
     InstagramGraphAPIError,
@@ -52,6 +61,130 @@ app.add_middleware(
 
 listing_service = ListingService(settings.effective_database_url)
 instagram_service = InstagramImportService(database_url=settings.effective_database_url)
+messaging_service = MessagingService(listing_service._session_factory)
+
+
+def messaging_user(claims: dict = Depends(get_current_user)) -> str:
+    try:
+        return str(UUID(claims["sub"]))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=401, detail="Usuario non válido")
+
+
+@app.post("/api/v1/conversations", status_code=201)
+def start_conversation(payload: ConversationStart, user_id: str = Depends(messaging_user)) -> dict:
+    try:
+        conversation_id = messaging_service.start(str(payload.listing_id), user_id, payload.body)
+    except ConversationUnavailable as error:
+        raise HTTPException(status_code=409, detail="Non é posible contactar co anunciante desta vivenda") from error
+    return {"id": conversation_id}
+
+
+@app.get("/api/v1/conversations")
+def conversations(user_id: str = Depends(messaging_user)) -> list[dict]:
+    return messaging_service.list(user_id)
+
+
+@app.get("/api/v1/conversations/{conversation_id}")
+def conversation_detail(conversation_id: UUID, user_id: str = Depends(messaging_user)) -> dict:
+    result = messaging_service.detail(str(conversation_id), user_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Conversa non atopada")
+    return result
+
+
+@app.post("/api/v1/conversations/{conversation_id}/messages", status_code=201)
+def send_message(conversation_id: UUID, payload: MessageCreate, user_id: str = Depends(messaging_user)) -> dict:
+    if not messaging_service.send(str(conversation_id), user_id, payload.body):
+        raise HTTPException(status_code=404, detail="Conversa non atopada")
+    return {"ok": True}
+
+
+@app.get("/api/v1/conversations/{conversation_id}/messages")
+def older_conversation_messages(conversation_id: UUID, before: UUID,
+                                user_id: str = Depends(messaging_user)) -> dict:
+    try:
+        result = messaging_service.older_messages(str(conversation_id), user_id, str(before))
+    except MessageCursorUnavailable as error:
+        raise HTTPException(status_code=404, detail="Mensaxe non atopada") from error
+    if result is None:
+        raise HTTPException(status_code=404, detail="Conversa non atopada")
+    return result
+
+
+@app.post("/api/v1/conversations/{conversation_id}/read")
+def read_messages(conversation_id: UUID, payload: MarkMessagesRead, user_id: str = Depends(messaging_user)) -> dict:
+    if not messaging_service.mark_read(str(conversation_id), user_id, [str(item) for item in payload.message_ids]):
+        raise HTTPException(status_code=404, detail="Conversa non atopada")
+    return {"ok": True}
+
+
+@app.put("/api/v1/conversations/{conversation_id}/status")
+def update_conversation_status(conversation_id: UUID, payload: ConversationStatusChange,
+                               user_id: str = Depends(messaging_user)) -> dict:
+    if not messaging_service.change_status(str(conversation_id), user_id, payload.status):
+        raise HTTPException(status_code=404, detail="Conversa non atopada")
+    return {"ok": True}
+
+
+def templates_user(user_id: str = Depends(messaging_user)) -> str:
+    if not (listing_service.has_role(user_id, "owner") or listing_service.has_seller_conversation(user_id)):
+        raise HTTPException(status_code=403, detail="Modelos dispoñibles só para anunciantes")
+    return user_id
+
+
+@app.get("/api/v1/message-templates")
+def list_message_templates(user_id: str = Depends(templates_user)) -> list[dict]:
+    return messaging_service.seller_templates(user_id, "list")
+
+
+@app.post("/api/v1/message-templates", status_code=201)
+def create_message_template(payload: MessageTemplate, user_id: str = Depends(templates_user)) -> dict:
+    return messaging_service.seller_templates(user_id, "create", title=payload.title, body=payload.body)
+
+
+@app.get("/api/v1/message-templates/defaults/disabled")
+def list_disabled_default_templates(user_id: str = Depends(templates_user)) -> list[str]:
+    return messaging_service.disabled_default_templates(user_id)
+
+
+@app.put("/api/v1/message-templates/defaults/{key}/visibility")
+def set_default_template_visibility(key: Literal["contact", "process", "visit", "details", "interest"],
+                                    payload: DefaultTemplateVisibility, user_id: str = Depends(templates_user)) -> dict:
+    messaging_service.set_default_template_enabled(user_id, key, payload.enabled)
+    return {"ok": True}
+
+
+@app.put("/api/v1/message-templates/defaults/{key}")
+def update_default_template(key: Literal["contact", "process", "visit", "details", "interest"],
+                            payload: MessageTemplate, user_id: str = Depends(templates_user)) -> dict:
+    return messaging_service.save_default_template(user_id, key, payload.title, payload.body)
+
+
+@app.put("/api/v1/message-templates/{template_id}")
+def update_message_template(template_id: UUID, payload: MessageTemplate,
+                            user_id: str = Depends(templates_user)) -> dict:
+    result = messaging_service.seller_templates(user_id, "update", str(template_id), payload.title, payload.body)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Modelo non atopado")
+    return result
+
+
+@app.put("/api/v1/message-templates/{template_id}/visibility")
+def set_personal_template_visibility(template_id: UUID, payload: DefaultTemplateVisibility,
+                                     user_id: str = Depends(templates_user)) -> dict:
+    result = messaging_service.set_personal_template_enabled(user_id, str(template_id), payload.enabled)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Modelo non atopado")
+    return result
+
+
+@app.delete("/api/v1/message-templates/{template_id}")
+def delete_message_template(template_id: UUID, user_id: str = Depends(templates_user)) -> dict:
+    result = messaging_service.seller_templates(user_id, "delete", str(template_id))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Modelo non atopado")
+    return result
 
 
 def admin_user(claims: dict = Depends(get_current_user)) -> dict:
@@ -68,9 +201,9 @@ def owner_user(claims: dict = Depends(get_current_user)) -> dict:
     try:
         user_id = str(UUID(claims["sub"]))
     except (ValueError, TypeError):
-        raise HTTPException(status_code=403, detail="Acceso restrinxido a propietarios")
+        raise HTTPException(status_code=403, detail="Acceso restrinxido a anunciantes")
     if not listing_service.has_role(user_id, "owner"):
-        raise HTTPException(status_code=403, detail="Acceso restrinxido a propietarios")
+        raise HTTPException(status_code=403, detail="Acceso restrinxido a anunciantes")
     return claims
 
 
@@ -113,18 +246,41 @@ def current_user(claims: dict = Depends(get_current_user)) -> CurrentUser:
         user_id = str(UUID(claims["sub"]))
     except (ValueError, TypeError):
         user_id = None
+    can_manage_homes = listing_service.has_role(user_id, "owner") if user_id else False
     return CurrentUser(
         id=claims["sub"],
         email=claims.get("email"),
         role=claims.get("role") or claims.get("user_metadata", {}).get("role"),
         name=listing_service.user_name(user_id) if user_id else None,
-        can_manage_homes=listing_service.has_role(user_id, "owner") if user_id else False,
+        can_manage_homes=can_manage_homes,
+        can_manage_templates=bool(user_id and (can_manage_homes or listing_service.has_seller_conversation(user_id))),
     )
 
 
 @app.get("/api/v1/admin/me", response_model=CurrentUser)
 def current_admin(claims: dict = Depends(admin_user)) -> CurrentUser:
     return current_user(claims)
+
+
+@app.get("/api/v1/auth/profile", response_model=Profile)
+def get_profile(user_id: str = Depends(messaging_user)) -> Profile:
+    profile = listing_service.profile(user_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Perfil non atopado")
+    return profile
+
+
+@app.put("/api/v1/auth/profile", response_model=Profile)
+def update_profile(payload: ProfileUpdate, user_id: str = Depends(messaging_user)) -> Profile:
+    if payload.instagram_username and not listing_service.has_role(user_id, "owner"):
+        raise HTTPException(status_code=403, detail="Instagram só está dispoñible para anunciantes")
+    try:
+        updated = listing_service.update_profile(user_id, payload)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail="O nome de usuario xa está en uso") from error
+    if not updated:
+        raise HTTPException(status_code=404, detail="Perfil non atopado")
+    return get_profile(user_id)
 
 
 @app.post("/api/v1/auth/login")

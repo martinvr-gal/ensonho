@@ -7,11 +7,13 @@ from uuid import uuid4
 import httpx
 from sqlalchemy import case, delete, func, select, text, update
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import IntegrityError
 
 from .config import Settings, get_settings
 from .database import Base, build_session_factory, migrate_sqlite_compatibility
 from .import_parser import parse_candidate
 from .models import (
+    ConversationRecord,
     HouseTypeRecord,
     InstagramSourceOwnerRecord,
     ListingImportMediaRecord,
@@ -26,7 +28,7 @@ from .models import (
     UserRoleRecord,
 )
 from .media_storage import MediaStorageError, SupabaseMediaStorage
-from .schemas import ImportedDraft, ImportedImage, InstagramImportRequest, InstagramPostLink, Listing, ListingCreate
+from .schemas import ImportedDraft, ImportedImage, InstagramImportRequest, InstagramPostLink, Listing, ListingCreate, Profile, ProfileUpdate
 
 HOUSE_TYPES = (
     "Detached house / 一戸建て (ikkodate)",
@@ -75,7 +77,13 @@ ROOM_TYPES = (
 class ListingService:
     def __init__(self, database_url: str | URL) -> None:
         self._engine, self._session_factory = build_session_factory(database_url)
-        Base.metadata.create_all(self._engine)
+        if self._engine.dialect.name == "sqlite":
+            Base.metadata.create_all(self._engine)
+        else:
+            Base.metadata.create_all(self._engine, tables=[
+                table for table in Base.metadata.sorted_tables
+                if table.name not in {"conversations", "conversation_messages", "conversation_status_history", "message_templates", "disabled_default_templates"}
+            ])
         migrate_sqlite_compatibility(self._engine)
         self._seed_reference_data()
 
@@ -106,6 +114,47 @@ class ListingService:
     def user_name(self, user_id: str) -> str | None:
         with self._session_factory() as session:
             return session.scalar(select(UserRecord.name).where(UserRecord.id == user_id))
+
+    def has_seller_conversation(self, user_id: str) -> bool:
+        with self._session_factory() as session:
+            return session.scalar(select(ConversationRecord.id).where(
+                ConversationRecord.seller_id == user_id,
+            ).limit(1)) is not None
+
+    def profile(self, user_id: str) -> Profile | None:
+        with self._session_factory() as session:
+            record = session.get(UserRecord, user_id)
+            if record is None:
+                return None
+            owner = session.scalar(
+                select(UserRoleRecord.user_id).join(RoleRecord, RoleRecord.id == UserRoleRecord.role_id)
+                .where(UserRoleRecord.user_id == user_id, RoleRecord.name == "owner")
+            ) is not None
+            return Profile(
+                name=record.name, surname=record.surname, username=record.username, email=record.email,
+                phone_number=record.phone_number, instagram_username=record.instagram_username,
+                can_manage_homes=owner,
+            )
+
+    def update_profile(self, user_id: str, payload: ProfileUpdate) -> bool:
+        with self._session_factory() as session:
+            record = session.get(UserRecord, user_id)
+            if record is None:
+                return False
+            for key, value in payload.model_dump().items():
+                if key in {"username", "phone_number", "instagram_username"} and not value:
+                    value = None
+                setattr(record, key, value)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                if payload.username and session.scalar(select(UserRecord.id).where(
+                    func.lower(UserRecord.username) == payload.username, UserRecord.id != user_id,
+                )):
+                    raise ValueError("Username already in use")
+                raise
+            return True
 
     def archived_count(self) -> int:
         with self._session_factory() as session:
@@ -215,6 +264,10 @@ class ListingService:
             session.execute(update(ListingImportRecord).where(
                 ListingImportRecord.listing_id == listing_id
             ).values(listing_id=None))
+            if self._engine.dialect.name == "sqlite":
+                session.execute(update(ConversationRecord).where(
+                    ConversationRecord.listing_id == listing_id
+                ).values(listing_id=None))
             session.execute(delete(RoomRecord).where(RoomRecord.listing_id == listing_id))
             session.execute(delete(ListingMediaRecord).where(ListingMediaRecord.listing_id == listing_id))
             session.delete(record)

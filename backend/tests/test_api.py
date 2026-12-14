@@ -37,6 +37,7 @@ from app.models import (
 from app.schemas import ListingCreate, ListingMode
 from app.media_storage import MediaStorageError, SupabaseMediaStorage
 from app.service import ListingService
+from app.messaging import MessagingService
 
 
 client = TestClient(app)
@@ -446,6 +447,7 @@ def test_current_user_accepts_a_valid_supabase_style_token(monkeypatch) -> None:
         "role": "authenticated",
         "name": None,
         "can_manage_homes": False,
+        "can_manage_templates": False,
     }
 
 
@@ -459,6 +461,51 @@ def test_current_user_returns_own_profile_name(monkeypatch, tmp_path) -> None:
     response = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {access_token()}"})
     assert response.status_code == 200
     assert response.json()["name"] == "adminex"
+
+
+def test_profile_edits_are_private_validated_and_do_not_change_roles(monkeypatch, tmp_path) -> None:
+    listings = ListingService(f"sqlite:///{tmp_path / 'edit-profile.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    other_id = str(uuid4())
+    with listings._session_factory() as session:
+        session.add_all([
+            UserRecord(id=TEST_USER_ID, name="Google", surname="", email="google@example.test",
+                       username=None, state="active", created_at=datetime.now(UTC)),
+            UserRecord(id=other_id, name="Other", surname="", email="other@example.test",
+                       username="taken", state="active", created_at=datetime.now(UTC)),
+        ])
+        session.commit()
+    headers = {"Authorization": f"Bearer {access_token()}"}
+    payload = {"name": "  Aki ", "surname": " Sato ", "username": " New.Name ",
+               "phone_number": " 123 ", "instagram_username": None}
+    assert client.get("/api/v1/auth/profile").status_code == 401
+    assert client.get("/api/v1/auth/profile", headers=headers).json()["username"] is None
+    response = client.put("/api/v1/auth/profile", json=payload, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"name": "Aki", "surname": "Sato", "username": "new.name",
+                               "email": "google@example.test", "phone_number": "123",
+                               "instagram_username": None, "can_manage_homes": False}
+    assert listings.email_for_username("new.name") == "google@example.test"
+    assert client.put("/api/v1/auth/profile", json={**payload, "username": "TAKEN"}, headers=headers).status_code == 409
+    assert client.put("/api/v1/auth/profile", json={**payload, "name": "  "}, headers=headers).status_code == 422
+    assert client.put("/api/v1/auth/profile", json={**payload, "username": "bad name"}, headers=headers).status_code == 422
+    assert client.put("/api/v1/auth/profile", json={**payload, "role": "admin"}, headers=headers).status_code == 422
+    assert client.put("/api/v1/auth/profile", json={**payload, "email": "new@example.test"}, headers=headers).status_code == 422
+    assert client.put("/api/v1/auth/profile", json={**payload, "instagram_username": "@aki"}, headers=headers).status_code == 403
+    assert not listings.has_role(TEST_USER_ID, "owner")
+    assert listings.profile(other_id).name == "Other"
+    assert client.get("/api/v1/auth/profile", headers={"Authorization": f"Bearer {access_token(user_id=str(uuid4()))}"}).status_code == 404
+
+    with listings._session_factory() as session:
+        role_id = session.scalar(select(RoleRecord.id).where(RoleRecord.name == "owner"))
+        session.add(UserRoleRecord(user_id=TEST_USER_ID, role_id=role_id))
+        session.commit()
+    response = client.put("/api/v1/auth/profile", json={**payload, "username": "", "instagram_username": "@Aki.Homes"},
+                          headers=headers)
+    assert response.status_code == 200
+    assert response.json()["username"] is None
+    assert response.json()["instagram_username"] == "aki.homes"
+    assert response.json()["can_manage_homes"] is True
 
 
 def test_current_user_verifies_supabase_asymmetric_tokens(monkeypatch) -> None:
@@ -921,6 +968,272 @@ def test_seller_names_use_profile_and_do_not_misidentify_importer(monkeypatch, t
     assert public[imported.id]["seller_name"] is None
     assert "email" not in public[direct.id]
     assert "surname" not in public[direct.id]
+
+
+def test_messaging_participants_unread_status_and_deleted_listing(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'messages.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    owner, buyer, stranger = [str(uuid4()) for _ in range(3)]
+    with listings._session_factory() as session:
+        for user_id in (owner, buyer, stranger):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+        session.get(UserRecord, buyer).name = " Aki "
+        session.get(UserRecord, buyer).surname = " Sato "
+        session.get(UserRecord, owner).name = "Ken"
+        session.get(UserRecord, owner).surname = "Tanaka"
+        session.get(UserRecord, owner).username = "seller"
+        session.commit()
+    home = listings.create(ListingCreate(title="Test home", mode="sale"), owner, published=True)
+    headers = lambda user: {"Authorization": f"Bearer {access_token(user_id=user)}"}
+    start = {"listing_id": home.id, "body": " Hello "}
+    assert client.post("/api/v1/conversations", json=start).status_code == 401
+    assert client.post("/api/v1/conversations", json={**start, "body": "  "}, headers=headers(buyer)).status_code == 422
+    assert client.post("/api/v1/conversations", json=start, headers=headers(owner)).status_code == 409
+    result = client.post("/api/v1/conversations", json=start, headers=headers(buyer))
+    assert result.status_code == 201
+    conversation_id = result.json()["id"]
+    base = f"/api/v1/conversations/{conversation_id}"
+    assert client.get("/api/v1/conversations", headers=headers(owner)).json()[0]["other_name"] == "Aki Sato"
+    assert client.get(base, headers=headers(owner)).json()["other_name"] == "Aki Sato"
+    assert client.get("/api/v1/conversations", headers=headers(buyer)).json()[0]["other_name"] == "seller"
+    assert client.get(base, headers=headers(buyer)).json()["other_name"] == "seller"
+    with listings._session_factory() as session:
+        session.get(UserRecord, buyer).surname = ""
+        session.commit()
+    assert client.get(base, headers=headers(owner)).json()["other_name"] == "Aki"
+    assert client.post("/api/v1/conversations", json=start, headers=headers(buyer)).json()["id"] == conversation_id
+    assert client.get("/api/v1/conversations", headers=headers(stranger)).json() == []
+    assert client.get(base, headers=headers(stranger)).status_code == 404
+    assert client.post(f"{base}/messages", json={"body": "intruder"}, headers=headers(stranger)).status_code == 404
+    assert client.put(f"{base}/status", json={"status": "closed"}, headers=headers(stranger)).status_code == 404
+    assert client.get("/api/v1/conversations", headers=headers(owner)).json()[0]["unread"] == 2
+    messages = client.get(base, headers=headers(owner)).json()["messages"]
+    assert messages[0]["body"] == "Hello"
+    assert client.post(f"{base}/read", json={"message_ids": [messages[0]["id"]]}, headers=headers(owner)).status_code == 200
+    assert client.get("/api/v1/conversations", headers=headers(owner)).json()[0]["unread"] == 1
+    assert client.post(f"{base}/messages", json={"body": "Response"}, headers=headers(owner)).status_code == 201
+    assert client.get("/api/v1/conversations", headers=headers(buyer)).json()[0]["unread"] == 1
+    assert client.get(base, headers=headers(owner)).json()["status"] == "inquiry"
+    assert client.get(base, headers=headers(owner)).json()["can_manage_status"] is True
+    assert client.put(f"{base}/status", json={"status": "formal_interest"}, headers=headers(buyer)).status_code == 404
+    assert client.put(f"{base}/status", json={"status": "visit"}, headers=headers(owner)).status_code == 422
+    assert client.put(f"{base}/status", json={"status": "formal_interest"}, headers=headers(owner)).status_code == 200
+    detail = client.get(base, headers=headers(buyer)).json()
+    assert detail["status"] is None
+    assert detail["can_manage_status"] is False
+    assert detail["status_history"] == []
+    assert client.get("/api/v1/conversations", headers=headers(buyer)).json()[0]["status"] is None
+    seller_detail = client.get(base, headers=headers(owner)).json()
+    assert seller_detail["status"] == "formal_interest"
+    assert seller_detail["status_history"][0]["mine"] is True
+    for status in ("negotiation", "sale_failed"):
+        assert client.put(f"{base}/status", json={"status": status}, headers=headers(buyer)).status_code == 404
+        assert client.put(f"{base}/status", json={"status": status}, headers=headers(owner)).status_code == 200
+        seller_detail = client.get(base, headers=headers(owner)).json()
+        assert seller_detail["status"] == status
+        assert seller_detail["status_history"][-1]["status"] == status
+    assert client.put(f"{base}/status", json={"status": "closed"}, headers=headers(owner)).status_code == 200
+    assert listings.delete_owned(home.id, owner)
+    detail = client.get(base, headers=headers(buyer)).json()
+    assert detail["listing_id"] is None
+    assert detail["listing_title"] == "Test home"
+    assert len(detail["messages"]) == 3
+    assert client.post(f"{base}/messages", json={"body": "Follow-up"}, headers=headers(buyer)).status_code == 201
+
+
+def test_legacy_sqlite_messaging_statuses_preserve_history(tmp_path):
+    from sqlalchemy import create_engine, text
+    from app.database import migrate_sqlite_compatibility
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-status.db'}")
+    with engine.begin() as connection:
+        connection.execute(text("create table conversations (status varchar(30))"))
+        connection.execute(text("create table conversation_status_history (status varchar(30))"))
+        for value in ("visit", "negotiation", "not_interested", "closed", "formal_interest"):
+            connection.execute(text("insert into conversations values (:status)"), {"status": value})
+            connection.execute(text("insert into conversation_status_history values (:status)"), {"status": value})
+    migrate_sqlite_compatibility(engine)
+    with engine.connect() as connection:
+        statuses = connection.execute(text("select status from conversations")).scalars().all()
+        history = connection.execute(text("select status from conversation_status_history")).scalars().all()
+    assert statuses == ["inquiry", "negotiation", "inquiry", "closed", "formal_interest"]
+    assert history == ["visit", "negotiation", "not_interested", "closed", "formal_interest"]
+
+
+def test_conversation_messages_paginate_without_skips(monkeypatch, tmp_path):
+    from app.models import MessageRecord
+
+    listings = ListingService(f"sqlite:///{tmp_path / 'message-pages.db'}")
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    owner, buyer, stranger = (str(uuid4()) for _ in range(3))
+    with listings._session_factory() as session:
+        for user_id in (owner, buyer, stranger):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="Test home", mode="sale"), owner, published=True)
+    headers = lambda user: {"Authorization": f"Bearer {access_token(user_id=user)}"}
+    conversation = client.post("/api/v1/conversations", json={"listing_id": home.id, "body": "First"}, headers=headers(buyer)).json()["id"]
+    with listings._session_factory() as session:
+        first = session.scalar(select(MessageRecord).where(MessageRecord.conversation_id == conversation))
+        first.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+        for index in range(24):
+            session.add(MessageRecord(id=str(uuid4()), conversation_id=conversation, sender_id=buyer,
+                                      body=f"Message {index}", created_at=datetime(2026, 1, 2, tzinfo=UTC)))
+        session.commit()
+    base = f"/api/v1/conversations/{conversation}"
+    page = client.get(base, headers=headers(owner)).json()
+    assert len(page["messages"]) == 10 and page["has_more"]
+    received = page["messages"][:]
+    cursor = page["messages"][0]["id"]
+    assert client.get(f"{base}/messages", params={"before": cursor}, headers=headers(stranger)).status_code == 404
+    assert client.get(f"{base}/messages", params={"before": str(uuid4())}, headers=headers(owner)).status_code == 404
+    while page["has_more"]:
+        page = client.get(f"{base}/messages", params={"before": cursor}, headers=headers(owner)).json()
+        received = page["messages"] + received
+        cursor = page["messages"][0]["id"]
+    assert len(received) == 25
+    assert len({message["id"] for message in received}) == 25
+    assert received[0]["body"] == "First"
+    assert [message["id"] for message in received[1:]] == sorted(message["id"] for message in received[1:])
+
+
+def test_seller_message_templates_are_private_and_reusable(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'templates.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    seller, buyer, other = (str(uuid4()) for _ in range(3))
+    with listings._session_factory() as session:
+        for user_id in (seller, buyer, other):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="Test home", mode="sale"), seller, published=True)
+    other_home = listings.create(ListingCreate(title="Other home", mode="sale"), other, published=True)
+    headers = lambda user: {"Authorization": f"Bearer {access_token(user_id=user)}"}
+    first = client.post("/api/v1/conversations", json={"listing_id": home.id, "body": "Hello"}, headers=headers(buyer)).json()["id"]
+    second = client.post("/api/v1/conversations", json={"listing_id": home.id, "body": "Hello"}, headers=headers(other)).json()["id"]
+    third = client.post("/api/v1/conversations", json={"listing_id": other_home.id, "body": "Hello"}, headers=headers(buyer)).json()["id"]
+    path = "/api/v1/message-templates"
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=headers(buyer)).status_code == 403
+    assert client.get("/api/v1/auth/me", headers=headers(seller)).json()["can_manage_templates"] is True
+    assert client.post(path, json={"title": "  ", "body": "Hi"}, headers=headers(seller)).status_code == 422
+    created = client.post(path, json={"title": " Contact ", "body": " Hello "}, headers=headers(seller))
+    assert created.status_code == 201
+    item = created.json()
+    assert item["title"] == "Contact" and item["body"] == "Hello"
+    assert client.get(path, headers=headers(seller)).json() == [item]
+    assert client.get(path, headers=headers(other)).json() == []
+    default_path = f"{path}/defaults/contact"
+    assert client.put(default_path, json={"title": "Contact", "body": "Private"}, headers=headers(buyer)).status_code == 403
+    override = client.put(default_path, json={"title": "My contact", "body": "Write here"}, headers=headers(seller))
+    assert override.status_code == 200 and override.json()["default_key"] == "contact"
+    updated = client.put(default_path, json={"title": "My contact", "body": "New details"}, headers=headers(seller))
+    assert updated.json()["id"] == override.json()["id"]
+    assert updated.json()["body"] == "New details"
+    disabled_path = f"{path}/defaults/disabled"
+    visibility_path = f"{default_path}/visibility"
+    assert client.get(disabled_path, headers=headers(seller)).json() == []
+    assert client.get(disabled_path, headers=headers(buyer)).status_code == 403
+    assert client.put(visibility_path, json={"enabled": False}, headers=headers(buyer)).status_code == 403
+    for _ in range(2):
+        assert client.put(visibility_path, json={"enabled": False}, headers=headers(seller)).status_code == 200
+    assert client.get(disabled_path, headers=headers(seller)).json() == ["contact"]
+    assert client.get(disabled_path, headers=headers(other)).json() == []
+    assert client.get(path, headers=headers(seller)).json() == [item, updated.json()]
+    assert client.put(f"{path}/defaults/unknown/visibility", json={"enabled": False}, headers=headers(seller)).status_code == 422
+    assert client.put(visibility_path, json={"enabled": True}, headers=headers(seller)).status_code == 200
+    assert client.get(disabled_path, headers=headers(seller)).json() == []
+    assert client.get(path, headers=headers(seller)).json() == [item, updated.json()]
+    assert client.get(path, headers=headers(other)).json() == []
+    assert client.put(f"{path}/defaults/unknown", json={"title": "X", "body": "X"}, headers=headers(seller)).status_code == 422
+    assert client.put(f"{path}/{item['id']}", json={"title": "X", "body": "X"}, headers=headers(other)).status_code == 404
+    assert client.delete(f"{path}/{item['id']}", headers=headers(buyer)).status_code == 403
+    personal_visibility = f"{path}/{item['id']}/visibility"
+    assert item["enabled"] is True
+    assert client.put(personal_visibility, json={"enabled": False}, headers=headers(buyer)).status_code == 403
+    assert client.put(personal_visibility, json={"enabled": False}, headers=headers(other)).status_code == 404
+    assert client.put(f"{path}/{override.json()['id']}/visibility", json={"enabled": False}, headers=headers(seller)).status_code == 404
+    assert client.put(personal_visibility, json={"enabled": False}, headers=headers(seller)).json()["enabled"] is False
+    changed = client.put(f"{path}/{item['id']}", json={"title": "Visit", "body": "When?"}, headers=headers(seller))
+    assert changed.status_code == 200 and changed.json()["body"] == "When?" and changed.json()["enabled"] is False
+    assert client.get(path, headers=headers(seller)).json()[0] == changed.json()
+    reenabled = client.put(personal_visibility, json={"enabled": True}, headers=headers(seller))
+    assert reenabled.json()["enabled"] is True and reenabled.json()["body"] == "When?"
+    assert client.delete(f"{path}/{item['id']}", headers=headers(seller)).status_code == 200
+    assert client.get(path, headers=headers(seller)).json() == [updated.json()]
+    owner_without_conversations = str(uuid4())
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=owner_without_conversations, name="Owner", surname="", email="owner@example.test",
+                               state="active", created_at=datetime.now(UTC)))
+        role_id = session.scalar(select(RoleRecord.id).where(RoleRecord.name == "owner"))
+        session.add(UserRoleRecord(user_id=owner_without_conversations, role_id=role_id))
+        session.commit()
+    assert client.get(path, headers=headers(owner_without_conversations)).json() == []
+
+
+def test_legacy_sqlite_templates_are_enabled(tmp_path):
+    from sqlalchemy import create_engine, text
+    from app.database import migrate_sqlite_compatibility
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-templates.db'}")
+    with engine.begin() as connection:
+        connection.execute(text("create table message_templates (owner_id text, default_key varchar(20))"))
+        connection.execute(text("insert into message_templates values ('owner', null)"))
+    migrate_sqlite_compatibility(engine)
+    migrate_sqlite_compatibility(engine)
+    with engine.connect() as connection:
+        assert connection.execute(text("select enabled from message_templates")).scalar_one() == 1
+
+
+def test_messaging_rejects_unassigned_import_and_unpublished_listing(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'message_import.db'}")
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    owner, buyer = str(uuid4()), str(uuid4())
+    with listings._session_factory() as session:
+        for user_id in (owner, buyer):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    payload = ListingCreate(title="Test home", mode="sale")
+    imported = listings.create(payload, owner, published=True)
+    draft = listings.create(payload, owner, published=False)
+    with listings._session_factory() as session:
+        session.add(ListingImportRecord(id=str(uuid4()), user_id=owner, source_owner_id=None,
+            listing_id=imported.id, source="instagram", source_account_id="source",
+            source_post_id="post", status="imported", raw_payload={}, created_at=datetime.now(UTC)))
+        session.commit()
+    for listing_id in (imported.id, draft.id):
+        response = client.post("/api/v1/conversations", json={"listing_id": listing_id, "body": "Hello"},
+                               headers={"Authorization": f"Bearer {access_token(user_id=buyer)}"})
+        assert response.status_code == 409
+
+
+def test_messaging_import_goes_to_source_owner_not_importer(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'message_source.db'}")
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    importer, owner, buyer = [str(uuid4()) for _ in range(3)]
+    with listings._session_factory() as session:
+        for user_id in (importer, owner, buyer):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="Imported home", mode="sale"), importer, published=True)
+    with listings._session_factory() as session:
+        session.add(ListingImportRecord(id=str(uuid4()), user_id=importer, source_owner_id=owner,
+            listing_id=home.id, source="instagram", source_account_id="source",
+            source_post_id="post", status="imported", raw_payload={}, created_at=datetime.now(UTC)))
+        session.commit()
+    response = client.post("/api/v1/conversations", json={"listing_id": home.id, "body": "Hello"},
+                           headers={"Authorization": f"Bearer {access_token(user_id=buyer)}"})
+    assert response.status_code == 201
+    for user_id, expected in ((owner, 1), (importer, 0)):
+        inbox = client.get("/api/v1/conversations", headers={"Authorization": f"Bearer {access_token(user_id=user_id)}"})
+        assert len(inbox.json()) == expected
 
 
 def test_owner_imports_one_instagram_post_before_publishing(monkeypatch, tmp_path):

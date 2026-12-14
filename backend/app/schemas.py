@@ -4,8 +4,9 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 
 class ListingMode(StrEnum):
@@ -73,6 +74,43 @@ class Listing(ListingCreate):
     images: list["ImportedImage"] = Field(default_factory=list)
 
 
+class MessageCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def trim_body(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class ConversationStart(MessageCreate):
+    listing_id: UUID
+
+
+class MarkMessagesRead(BaseModel):
+    message_ids: list[UUID] = Field(max_length=1000)
+
+
+class ConversationStatusChange(BaseModel):
+    status: Literal["inquiry", "formal_interest", "negotiation", "closed", "sale_failed"]
+
+
+class MessageTemplate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=100)
+    body: str = Field(min_length=1, max_length=5000)
+
+    @field_validator("title", "body", mode="before")
+    @classmethod
+    def trim_fields(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class DefaultTemplateVisibility(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 class PasswordLogin(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=1024)
@@ -116,8 +154,47 @@ class UserRegistration(BaseModel):
     @model_validator(mode="after")
     def validate_account(self):
         if self.account_type != "owner" and self.instagram_username:
-            raise ValueError("A conta de Instagram só se solicita a propietarios")
+            raise ValueError("A conta de Instagram só se solicita a anunciantes")
         return self
+
+
+class ProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    surname: str = Field(max_length=120)
+    username: str | None = None
+    phone_number: str | None = Field(default=None, max_length=40)
+    instagram_username: str | None = None
+
+    @field_validator("name", "surname", "phone_number", mode="before")
+    @classmethod
+    def trim_fields(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def validate_username(cls, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return UserRegistration.validate_username(value)
+
+    @field_validator("instagram_username", mode="before")
+    @classmethod
+    def validate_instagram(cls, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return UserRegistration.validate_instagram(value)
+
+
+class Profile(BaseModel):
+    name: str
+    surname: str
+    username: str | None
+    email: str
+    phone_number: str | None
+    instagram_username: str | None
+    can_manage_homes: bool
 
 
 class PasswordRecovery(BaseModel):
@@ -239,3 +316,4 @@ class CurrentUser(BaseModel):
     role: str | None = None
     name: str | None = None
     can_manage_homes: bool = False
+    can_manage_templates: bool = False

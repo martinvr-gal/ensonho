@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
-import { useParams } from "next/navigation";
+import { useEffect, useId, useState, type FormEvent } from "react";
+import { useParams, useRouter } from "next/navigation";
 import { api, ApiError, type HomeListing } from "../../api";
 import { listingPrice, type ExchangeRates, useCurrency } from "../../currency";
 import { Header, useLocale } from "../../locale";
+import { useSession } from "../../session";
 
 function RateInfo({ rates, checked, labels }: {
   rates: ExchangeRates;
@@ -25,6 +26,8 @@ function RateInfo({ rates, checked, labels }: {
 
 export default function HomePage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
+  const { session, ready } = useSession();
   const { locale, content, changeLocale } = useLocale();
   const { currency } = useCurrency();
   const [home, setHome] = useState<HomeListing | null>(null);
@@ -33,6 +36,8 @@ export default function HomePage() {
   const [ratesError, setRatesError] = useState(false);
   const [photo, setPhoto] = useState(0);
   const [backUrl, setBackUrl] = useState("/homes");
+  const [contactBusy, setContactBusy] = useState(false);
+  const [contactError, setContactError] = useState(false);
 
   useEffect(() => {
     setBackUrl(`/homes${window.location.search}`);
@@ -68,6 +73,23 @@ export default function HomePage() {
   const checked = rates && new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(rates.checked_at));
   const price = (amount: string | null, original: HomeListing["sale_price_currency"]) =>
     listingPrice(amount, original, currency, locale, rates, content) ?? content.notSpecified;
+
+  async function contact(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!session) return;
+    const body = String(new FormData(event.currentTarget).get("body") || "").trim();
+    if (!body) return;
+    setContactBusy(true);
+    setContactError(false);
+    try {
+      const conversation = await api<{ id: string }>("/api/v1/conversations", {
+        method: "POST", headers: { Authorization: `Bearer ${session.token}` },
+        body: JSON.stringify({ listing_id: id, body }),
+      });
+      router.push(`/messages?conversation=${encodeURIComponent(conversation.id)}`);
+    } catch { setContactError(true); }
+    finally { setContactBusy(false); }
+  }
 
   return <main>
     <Header locale={locale} changeLocale={changeLocale} />
@@ -107,6 +129,17 @@ export default function HomePage() {
           {home.published_at && <div><dt>{content.publishedOn}</dt><dd><time dateTime={home.published_at}>{new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(home.published_at))}</time></dd></div>}
         </dl>
         {home.description && <section><h2>{content.description}</h2><p className="preserve-lines">{home.description}</p></section>}
+        <section className="listing-contact">
+          <h2>{content.contactSeller}</h2>
+          {!home.seller_name ? <p>{content.contactUnavailable}</p> : ready && (!session
+            ? <p>{content.contactSignIn} <a className="text-link" href={`/login?next=${encodeURIComponent(`/homes/${id}${backUrl.slice("/homes".length)}`)}`}>{content.signIn}</a></p>
+            : <form className="review-form" onSubmit={contact}>
+              <p>{content.emailNotAvailable}</p>
+              <label>{content.messageLabel}<textarea name="body" required maxLength={5000} /></label>
+              {contactError && <p role="alert">{content.contactError}</p>}
+              <button className="button" type="submit" disabled={contactBusy}>{content.sendMessage}</button>
+            </form>)}
+        </section>
       </>}
     </section>
   </main>;

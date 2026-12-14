@@ -80,7 +80,7 @@ export default function RegisterHomePage() {
     <section className="content-section">
       <h1 className="page-title">{content.registerHome}</h1>
       {ready && (!session || !session.canManageHomes
-        ? <p>{content.ownerRequired} {!session && <a className="text-link" href="/login">{content.signIn}</a>}</p>
+        ? <p>{content.ownerRequired} {!session && <a className="text-link" href="/login?next=%2Fowner%2Fnew">{content.signIn}</a>}</p>
         : done ? <><p role="status">{content.homeRegistered}</p><a className="text-link" href="/owner">{content.ownerPanel}</a></>
         : <>
           <form className="review-form" onSubmit={importPost}>

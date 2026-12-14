@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { api } from "../api";
 import { Header, useLocale } from "../locale";
 import { useSession } from "../session";
+import { beginGoogleSignIn, safeNext } from "../google-auth";
 
 export default function LoginPage() {
   const { locale, content, changeLocale } = useLocale();
@@ -12,10 +13,11 @@ export default function LoginPage() {
   const router = useRouter();
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [googleError, setGoogleError] = useState(false);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.hash.slice(1)).get("type") === "signup") {
-      window.history.replaceState(null, "", window.location.pathname);
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
     }
   }, []);
 
@@ -34,15 +36,31 @@ export default function LoginPage() {
       });
       form.reset();
       signIn(result.access_token, user);
-      router.push("/");
+      const next = new URLSearchParams(window.location.search).get("next");
+      router.push(safeNext(next));
     } catch { setError(true); }
     finally { setBusy(false); }
+  }
+
+  async function googleSignIn() {
+    setBusy(true);
+    setGoogleError(false);
+    try { await beginGoogleSignIn(new URLSearchParams(window.location.search).get("next")); }
+    catch { setGoogleError(true); setBusy(false); }
   }
 
   return <main>
     <Header locale={locale} changeLocale={changeLocale} />
     <section className="content-section">
       <h1 className="page-title">{content.signIn}</h1>
+      <h2 className="quick-sign-in-title">{content.quickSignIn}</h2>
+      <button className="google-sign-in" type="button" onClick={() => void googleSignIn()} disabled={busy}>
+        <img className="google-sign-in-icon" src="/google-g.png" alt="" width="20" height="20" />
+        <span>{content.googleSignIn}</span>
+      </button>
+      <p className="google-sign-in-note">{content.googleNewAccount}</p>
+      {googleError && <p role="alert">{content.googleError}</p>}
+      <div className="login-divider" aria-hidden="true"><span>{content.signInOr}</span></div>
       <form className="review-form login-form" onSubmit={submit}>
         <label>{content.emailOrUsername}<input name="email" type="text" required autoComplete="username" autoCapitalize="none" /></label>
         <label>{content.password}<input name="password" type="password" required autoComplete="current-password" /></label>

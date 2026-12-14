@@ -168,3 +168,59 @@ class ListingImportMediaRecord(Base):
     source_url = Column(Text, nullable=True)
     position = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class ConversationRecord(Base):
+    __tablename__ = "conversations"
+    __table_args__ = (UniqueConstraint("listing_key", "buyer_id", name="uq_conversation_listing_buyer"),)
+
+    id = Column(UUIDString(), primary_key=True)
+    listing_id = Column(ForeignKey("listings.id", ondelete="SET NULL"), nullable=True)
+    listing_key = Column(UUIDString(), nullable=False)
+    listing_title = Column(String(160), nullable=False)
+    buyer_id = Column(ForeignKey("user_profiles.id"), nullable=False)
+    seller_id = Column(ForeignKey("user_profiles.id"), nullable=False)
+    status = Column(String(30), nullable=False, default="inquiry")
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class MessageRecord(Base):
+    __tablename__ = "conversation_messages"
+
+    id = Column(UUIDString(), primary_key=True)
+    conversation_id = Column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    sender_id = Column(ForeignKey("user_profiles.id"), nullable=False)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    read_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class ConversationStatusRecord(Base):
+    __tablename__ = "conversation_status_history"
+
+    id = Column(UUIDString(), primary_key=True)
+    conversation_id = Column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    changed_by = Column(ForeignKey("user_profiles.id"), nullable=False)
+    status = Column(String(30), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class MessageTemplateRecord(Base):
+    __tablename__ = "message_templates"
+    __table_args__ = (UniqueConstraint("owner_id", "default_key", name="uq_message_template_default"),)
+
+    id = Column(UUIDString(), primary_key=True)
+    owner_id = Column(ForeignKey("user_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    default_key = Column(String(20), nullable=True)
+    title = Column(String(100), nullable=False)
+    body = Column(Text, nullable=False)
+    enabled = Column(Boolean, nullable=False, server_default="true")
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class DisabledDefaultTemplateRecord(Base):
+    __tablename__ = "disabled_default_templates"
+
+    owner_id = Column(ForeignKey("user_profiles.id", ondelete="CASCADE"), primary_key=True)
+    default_key = Column(String(20), primary_key=True)

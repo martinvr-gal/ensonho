@@ -2,6 +2,19 @@ export const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"
 import type { Currency } from "./currency";
 
 export type Image = { position: number; media_type: string; url: string };
+export type ConversationStatus = "inquiry" | "formal_interest" | "negotiation" | "closed" | "sale_failed";
+export type HistoricalConversationStatus = ConversationStatus | "visit" | "not_interested";
+export type ConversationSummary = {
+  id: string; listing_id: string | null; listing_title: string; other_name: string | null;
+  status: ConversationStatus | null; created_at: string; updated_at: string; unread: number;
+};
+export type ConversationDetail = {
+  id: string; listing_id: string | null; listing_title: string; other_name: string | null;
+  status: ConversationStatus | null; can_manage_status: boolean; created_at: string;
+  messages: { id: string; body: string; mine: boolean; created_at: string; read_at: string | null }[];
+  has_more: boolean;
+  status_history: { status: HistoricalConversationStatus; mine: boolean; created_at: string }[];
+};
 export type HomeListing = {
   id: string;
   seller_name: string | null;

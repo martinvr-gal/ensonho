@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type HomeListing } from "../api";
 import { Header, useLocale } from "../locale";
 import { currencySymbols, listingPrice, type ExchangeRates, useCurrency } from "../currency";
-import { hasRange, matchesSearch, parsePagination, parseSearch, type SearchFilters } from "../search";
+import { hasRange, matchesSearch, parsePagination, parseSearch, resolveSearchQuery, type SearchFilters } from "../search";
 import { SearchForm } from "../search-form";
 
 export default function HomesPage() {
@@ -17,11 +17,25 @@ export default function HomesPage() {
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState<SearchFilters | null>(() => parseSearch(new URLSearchParams()));
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
+  const [formVersion, setFormVersion] = useState(0);
   const scrolledToResults = useRef(false);
 
   useEffect(() => {
-    setSearchQuery(window.location.search);
-    setFilters(parseSearch(new URLSearchParams(window.location.search)));
+    function restoreSearch(remount: boolean) {
+      const current = window.location.search;
+      const query = resolveSearchQuery(current, sessionStorage.getItem("ensonho-homes-search"));
+      if (!current && query) window.history.replaceState(window.history.state, "", `/homes${query}${window.location.hash}`);
+      const parsed = parseSearch(new URLSearchParams(query));
+      if (current && parsed) sessionStorage.setItem("ensonho-homes-search", current);
+      setSearchQuery(query);
+      setFilters(parsed);
+      if (remount) setFormVersion((version) => version + 1);
+    }
+    restoreSearch(false);
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) restoreSearch(true);
+    }
+    window.addEventListener("pageshow", onPageShow);
     let active = true;
     async function load() {
       try {
@@ -35,7 +49,7 @@ export default function HomesPage() {
     }
     void load();
     const timer = setInterval(load, 50 * 60 * 1000);
-    return () => { active = false; clearInterval(timer); };
+    return () => { active = false; clearInterval(timer); window.removeEventListener("pageshow", onPageShow); };
   }, []);
 
   const priceNeedsRates = !!filters && hasRange(filters.price) && homes.some((home) => {
@@ -90,7 +104,7 @@ export default function HomesPage() {
     <Header locale={locale} changeLocale={changeLocale} />
     <section className="content-section">
       <h1 className="page-title">{content.homes}</h1>
-      {searchQuery !== null && <SearchForm key={searchQuery} content={content} initialSearch={searchQuery} showMap />}
+      {searchQuery !== null && <SearchForm key={`${formVersion}:${searchQuery}`} content={content} initialSearch={searchQuery} showMap />}
       <div id="resultados" />
       {error && <p role="alert">{content.loadError}</p>}
       {!filters && <p role="alert">{content.invalidSearch}</p>}
@@ -112,18 +126,19 @@ export default function HomesPage() {
       </div>}
       <div className="cards">
         {visibleHomes.map((home) => <article className="card" key={home.id}>
-          <a className="card-photo" href={`/homes/${encodeURIComponent(home.id)}${detailQuery}`} aria-label={home.title}>
+          <a className="card-link" href={`/homes/${encodeURIComponent(home.id)}${detailQuery}`}>
+          <span className="card-photo">
             {home.images.length > 0
               ? <img src={home.images[0].url} alt="" loading="lazy" />
               : <span>{content.noPhoto}</span>}
-          </a>
+          </span>
           <div className="card-body">
             <p className="card-mode">{home.mode === "sale" ? content.buy : home.mode === "rent" ? content.rent : content.allOffers}</p>
             <div className="card-prices">
               {home.mode !== "rent" && <p>{content.salePrice}: {listingPrice(home.sale_price_amount, home.sale_price_currency, currency, locale, rates, content) ?? content.notSpecified}</p>}
               {home.mode !== "sale" && <p>{content.rentPrice}: {listingPrice(home.monthly_rent_amount, home.monthly_rent_currency, currency, locale, rates, content) ?? content.notSpecified}</p>}
             </div>
-            <h2><a href={`/homes/${encodeURIComponent(home.id)}${detailQuery}`}>{home.title}</a></h2>
+            <h2>{home.title}</h2>
             <p className="card-location">{[home.city, home.prefecture].filter(Boolean).join(", ") || content.notSpecified}</p>
             <p className="card-seller">{content.seller}: {home.seller_name || content.notSpecified}</p>
             <div className="card-features">
@@ -132,6 +147,7 @@ export default function HomesPage() {
               <span>{content.buildingSize}: {home.building_size_m2 != null ? home.building_size_m2.toLocaleString(locale) : content.notSpecified}</span>
             </div>
           </div>
+          </a>
         </article>)}
       </div>
       {!loading && !error && filters && !waitingForPriceRates && filtered.length > 0 && <nav className="homes-pagination" aria-label={content.paginationLabel}>

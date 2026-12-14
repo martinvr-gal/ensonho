@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { type Locale, supportedLocales } from "./i18n";
 import { useAdminSession, useSession } from "./session";
 import { currencies, type Currency, useCurrency } from "./currency";
+import { api, type ConversationSummary } from "./api";
 
 export function useLocale() {
   const [locale, setLocale] = useState<Locale>("gl");
@@ -31,10 +32,59 @@ export function Header({ locale, changeLocale, admin = false }: {
   const { session, ready, signOut } = admin ? adminSession : webSession;
   const [menuOpen, setMenuOpen] = useState(false);
   const [navigationOpen, setNavigationOpen] = useState(false);
+  const [unread, setUnread] = useState<number | null>(null);
+  const [inboxError, setInboxError] = useState(false);
+  const [loginUrl, setLoginUrl] = useState("/login");
+  const unreadBadge = unread ? (unread > 9 ? "9+" : String(unread)) : "";
   const menuRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const navigationRef = useRef<HTMLDivElement>(null);
   const navigationButtonRef = useRef<HTMLButtonElement>(null);
+
+  function currentLoginUrl() {
+    const { pathname, search, hash } = window.location;
+    const next = pathname === "/login" ? new URLSearchParams(search).get("next") : `${pathname}${search}${hash}`;
+    return next ? `/login?next=${encodeURIComponent(next)}` : "/login";
+  }
+
+  useEffect(() => {
+    function updateLoginUrl() { setLoginUrl(currentLoginUrl()); }
+    updateLoginUrl();
+    window.addEventListener("popstate", updateLoginUrl);
+    window.addEventListener("hashchange", updateLoginUrl);
+    return () => {
+      window.removeEventListener("popstate", updateLoginUrl);
+      window.removeEventListener("hashchange", updateLoginUrl);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (admin || !session?.token) {
+      setUnread(null);
+      setInboxError(false);
+      return;
+    }
+    let active = true;
+    const token = session.token;
+    async function refresh() {
+      try {
+        const items = await api<ConversationSummary[]>("/api/v1/conversations", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (active) { setUnread(items.filter((item) => item.unread > 0).length); setInboxError(false); }
+      } catch {
+        if (active) { setUnread(null); setInboxError(true); }
+      }
+    }
+    void refresh();
+    window.addEventListener("focus", refresh);
+    window.addEventListener("ensonho:messages-changed", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("ensonho:messages-changed", refresh);
+    };
+  }, [admin, session?.token]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -119,13 +169,19 @@ export function Header({ locale, changeLocale, admin = false }: {
       </label>
       {ready && (session ? <div className="account-menu" ref={menuRef}>
         <button ref={buttonRef} className="button button-small" type="button" aria-expanded={menuOpen}
-          aria-controls="account-menu" onClick={() => setMenuOpen(!menuOpen)}>{session.name}</button>
+          aria-controls="account-menu" onClick={() => setMenuOpen(!menuOpen)}>{session.name}{unreadBadge ? ` (${unreadBadge})` : ""}</button>
         {menuOpen && <div id="account-menu" className="account-menu-popup">
+          {!admin && <a href="/profile">{content.profile}</a>}
+          {!admin && <a href="/messages" aria-label={unread ? `${content.inbox} — ${content.unreadConversations}: ${unread}` : undefined}>{content.inbox}{unreadBadge ? ` (${unreadBadge})` : ""}</a>}
+          {!admin && session.canManageTemplates && <a href="/message-templates">{content.templatesTitle}</a>}
+          {!admin && inboxError && <p role="status">{content.inboxError}</p>}
           {!admin && session.canManageHomes && <a href="/owner">{content.ownerPanel}</a>}
           {!admin && session.canManageHomes && <a href="/owner/new">{content.registerHome}</a>}
-          <button type="button" onClick={() => { signOut(); setMenuOpen(false); }}>{admin ? content.adminSignOut : content.logout}</button>
+          <button type="button" onClick={() => { signOut(); window.location.assign("/"); }}>{admin ? content.adminSignOut : content.logout}</button>
         </div>}
-      </div> : <a className="button button-small" href={admin ? "/admin" : "/login"}>{content.signIn}</a>)}
+      </div> : <a className="button button-small" href={admin ? "/admin" : loginUrl}
+        onPointerDown={(event) => { if (!admin) event.currentTarget.href = currentLoginUrl(); }}
+        onKeyDown={(event) => { if (!admin) event.currentTarget.href = currentLoginUrl(); }}>{content.signIn}</a>)}
     </nav>
   </header>;
 }
