@@ -9,6 +9,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .auth import bearer_scheme, get_current_user, require_roles
@@ -33,9 +34,10 @@ from .schemas import (
     PasswordUpdate,
     Profile,
     ProfileUpdate,
+    SubscriptionChange,
     UserRegistration,
 )
-from .messaging import ConversationUnavailable, MessageCursorUnavailable, MessagingService
+from .messaging import ConversationUnavailable, MessageCursorUnavailable, MessagingService, SubscriptionRequired
 from .media_storage import MAX_IMAGE_BYTES, MediaStorageError
 from .service import (
     InstagramGraphAPIError,
@@ -64,11 +66,78 @@ instagram_service = InstagramImportService(database_url=settings.effective_datab
 messaging_service = MessagingService(listing_service._session_factory)
 
 
+@app.exception_handler(SubscriptionRequired)
+def subscription_required(_request, _error):
+    return JSONResponse(status_code=403, content={"detail": "Esta función require unha subscrición de pagamento"})
+
+
 def messaging_user(claims: dict = Depends(get_current_user)) -> str:
     try:
         return str(UUID(claims["sub"]))
     except (ValueError, TypeError):
         raise HTTPException(status_code=401, detail="Usuario non válido")
+
+
+def favorites_user(user_id: str = Depends(messaging_user)) -> str:
+    if not listing_service.can_favorite(user_id):
+        raise HTTPException(status_code=403, detail="Favoritos dispoñibles só para clientes activos")
+    return user_id
+
+
+@app.get("/api/v1/favorites", response_model=list[UUID])
+def favorites(user_id: str = Depends(favorites_user)) -> list[str]:
+    return listing_service.favorite_ids(user_id)
+
+
+@app.put("/api/v1/favorites/{listing_id}")
+def add_favorite(listing_id: UUID, user_id: str = Depends(favorites_user)) -> dict:
+    if not listing_service.add_favorite(user_id, str(listing_id)):
+        raise HTTPException(status_code=404, detail="Vivenda non atopada")
+    return {"ok": True}
+
+
+@app.delete("/api/v1/favorites/{listing_id}")
+def remove_favorite(listing_id: UUID, user_id: str = Depends(favorites_user)) -> dict:
+    listing_service.remove_favorite(user_id, str(listing_id))
+    return {"ok": True}
+
+
+@app.get("/api/v1/favorite-alerts")
+def favorite_alerts(user_id: str = Depends(favorites_user)) -> dict:
+    return listing_service.favorite_alerts(user_id)
+
+
+@app.post("/api/v1/favorite-alerts/read-all")
+def read_all_favorite_alerts(user_id: str = Depends(favorites_user)) -> dict:
+    listing_service.update_favorite_alert(user_id, None, "read")
+    return {"ok": True}
+
+
+@app.post("/api/v1/notifications/read-all")
+def read_all_notifications(user_id: str = Depends(messaging_user)) -> dict:
+    messaging_service.mark_all_notifications_read(user_id)
+    return {"ok": True}
+
+
+@app.post("/api/v1/favorites/{listing_id}/alerts/read")
+def read_listing_alerts(listing_id: UUID, user_id: str = Depends(favorites_user)) -> dict:
+    if not listing_service.read_listing_alerts(user_id, str(listing_id)):
+        raise HTTPException(status_code=404, detail="Favorita non atopada")
+    return {"ok": True}
+
+
+@app.post("/api/v1/favorite-alerts/{alert_id}/read")
+def read_favorite_alert(alert_id: UUID, user_id: str = Depends(favorites_user)) -> dict:
+    if not listing_service.update_favorite_alert(user_id, str(alert_id), "read"):
+        raise HTTPException(status_code=404, detail="Aviso non atopado")
+    return {"ok": True}
+
+
+@app.delete("/api/v1/favorite-alerts/{alert_id}")
+def delete_favorite_alert(alert_id: UUID, user_id: str = Depends(favorites_user)) -> dict:
+    if not listing_service.update_favorite_alert(user_id, str(alert_id), "delete"):
+        raise HTTPException(status_code=404, detail="Aviso non atopado")
+    return {"ok": True}
 
 
 @app.post("/api/v1/conversations", status_code=201)
@@ -138,6 +207,11 @@ def list_message_templates(user_id: str = Depends(templates_user)) -> list[dict]
     return messaging_service.seller_templates(user_id, "list")
 
 
+@app.get("/api/v1/message-templates/capabilities")
+def message_template_capabilities(user_id: str = Depends(templates_user)) -> dict:
+    return {"can_customize": messaging_service.can_customize_templates(user_id)}
+
+
 @app.post("/api/v1/message-templates", status_code=201)
 def create_message_template(payload: MessageTemplate, user_id: str = Depends(templates_user)) -> dict:
     return messaging_service.seller_templates(user_id, "create", title=payload.title, body=payload.body)
@@ -197,6 +271,19 @@ def admin_user(claims: dict = Depends(get_current_user)) -> dict:
     return claims
 
 
+@app.get("/api/v1/admin/advertiser-subscriptions")
+def admin_advertiser_subscriptions(_claims: dict = Depends(admin_user)) -> list[dict]:
+    return listing_service.advertiser_subscriptions()
+
+
+@app.put("/api/v1/admin/advertiser-subscriptions/{user_id}")
+def admin_change_subscription(user_id: UUID, payload: SubscriptionChange,
+                              _claims: dict = Depends(admin_user)) -> dict:
+    if not listing_service.set_advertiser_subscription(str(user_id), payload.plan, payload.extra_agents, payload.extra_mega_promotions):
+        raise HTTPException(status_code=404, detail="Anunciante non atopado")
+    return {"ok": True}
+
+
 def owner_user(claims: dict = Depends(get_current_user)) -> dict:
     try:
         user_id = str(UUID(claims["sub"]))
@@ -205,6 +292,14 @@ def owner_user(claims: dict = Depends(get_current_user)) -> dict:
     if not listing_service.has_role(user_id, "owner"):
         raise HTTPException(status_code=403, detail="Acceso restrinxido a anunciantes")
     return claims
+
+
+@app.get("/api/v1/owner/subscription")
+def owner_subscription(claims: dict = Depends(owner_user)) -> dict:
+    result = listing_service.advertiser_subscription(str(UUID(claims["sub"])))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Anunciante non atopado")
+    return result
 
 
 def supabase_auth_request(method: str, path: str, payload: dict, token: str | None = None) -> dict:
@@ -254,6 +349,8 @@ def current_user(claims: dict = Depends(get_current_user)) -> CurrentUser:
         name=listing_service.user_name(user_id) if user_id else None,
         can_manage_homes=can_manage_homes,
         can_manage_templates=bool(user_id and (can_manage_homes or listing_service.has_seller_conversation(user_id))),
+        can_favorite=bool(user_id and listing_service.can_favorite(user_id)),
+        can_admin=bool(user_id and listing_service.has_role(user_id, "admin")),
     )
 
 
@@ -344,9 +441,16 @@ def list_listings() -> list[Listing]:
 
 
 @app.get("/api/v1/listings/{listing_id}", response_model=Listing)
-def get_listing(listing_id: UUID) -> Listing:
+def get_listing(listing_id: UUID, credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> Listing:
+    viewer_id = None
+    if credentials:
+        claims = get_current_user(credentials)
+        try:
+            viewer_id = str(UUID(claims["sub"]))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=401, detail="Usuario non válido")
     try:
-        results = listing_service.list(instagram_service._media_storage, listing_id=str(listing_id))
+        results = listing_service.list(instagram_service._media_storage, listing_id=str(listing_id), viewer_id=viewer_id)
     except (MediaStorageError, InstagramImportConfigurationError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     if not results:
@@ -471,9 +575,10 @@ def edit_owner_listing(listing_id: UUID, payload: ListingCreate, claims: dict = 
 
 
 @app.post("/api/v1/owner/listings/{listing_id}/{action}")
-def owner_listing_action(listing_id: UUID, action: Literal["archive", "restore"],
+def owner_listing_action(listing_id: UUID, action: Literal["archive", "restore", "sold"],
                          claims: dict = Depends(owner_user)) -> dict:
-    expected, target = ("published", "archived") if action == "archive" else ("archived", "published")
+    expected, target = {"archive": ("published", "archived"), "restore": ("archived", "published"),
+                        "sold": ("published", "sold")}[action]
     if not listing_service.change_status(str(listing_id), expected, target, str(UUID(claims["sub"]))):
         raise HTTPException(status_code=404, detail="Vivenda non atopada ou estado incorrecto")
     return {"ok": True}

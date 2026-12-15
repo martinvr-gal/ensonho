@@ -40,6 +40,14 @@ export function formatPrice(amount: number, currency: Currency, locale: string) 
     .join("");
 }
 
+export function selectedPrice(amount: string | null, original: Currency | null, currency: Currency,
+  locale: string, rates: ExchangeRates | null) {
+  if (!amount || !original) return null;
+  const value = Number(amount);
+  if (original === currency || !rates) return formatPrice(value, original, locale);
+  return formatPrice(value / rates.rates[original] * rates.rates[currency], currency, locale);
+}
+
 export function listingPrice(amount: string | null, original: Currency | null, currency: Currency, locale: string,
   rates: ExchangeRates | null, labels: { approximate: string; originalCurrency: string }) {
   if (!amount || !original) return null;
@@ -48,4 +56,21 @@ export function listingPrice(amount: string | null, original: Currency | null, c
   if (original === currency || !rates) return originalText;
   const converted = value / rates.rates[original] * rates.rates[currency];
   return `${labels.approximate} ${formatPrice(converted, currency, locale)} (${labels.originalCurrency}: ${originalText})`;
+}
+
+export function priceReduction(amount: string | null, currency: Currency | null, originalAmount: string | null,
+  originalCurrency: Currency | null, rates: ExchangeRates | null, locale: string): string | null {
+  if (!amount || !currency || !originalAmount || !originalCurrency) return null;
+  const current = Number(amount);
+  const original = Number(originalAmount);
+  if (!Number.isFinite(current) || !Number.isFinite(original) || current <= 0 || original <= 0) return null;
+  let converted = current;
+  if (currency !== originalCurrency) {
+    if (!rates || !(rates.rates[currency] > 0) || !(rates.rates[originalCurrency] > 0)) return null;
+    converted = current / rates.rates[currency] * rates.rates[originalCurrency];
+  }
+  const reduction = (1 - converted / original) * 100;
+  if (reduction <= 0) return null;
+  const formatter = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+  return reduction < 0.01 ? `<${formatter.format(0.01)}%` : `${formatter.format(reduction)}%`;
 }

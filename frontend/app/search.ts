@@ -87,3 +87,34 @@ export function matchesSearch(home: HomeListing, filters: SearchFilters, rates: 
   }
   return inRange(value, filters.price);
 }
+
+export const favoriteSorts = [
+  "default", "sale_asc", "sale_desc", "rent_asc", "rent_desc",
+  "bedrooms_asc", "bedrooms_desc", "area_asc", "area_desc", "prefecture_asc", "prefecture_desc",
+] as const;
+export type FavoriteSort = (typeof favoriteSorts)[number];
+
+export function sortFavorites(homes: HomeListing[], sort: FavoriteSort, rates: ExchangeRates | null, locale: string): HomeListing[] | null {
+  if (sort === "default") return homes;
+  const [field, direction] = sort.split("_");
+  const price = field === "sale" || field === "rent";
+  const values = homes.map((home) => {
+    if (price) {
+      const amount = field === "sale" ? home.sale_price_amount : home.monthly_rent_amount;
+      const currency = field === "sale" ? home.sale_price_currency : home.monthly_rent_currency;
+      return { home, value: amount && currency ? Number(amount) : null, currency };
+    }
+    return { home, value: field === "bedrooms" ? home.bedrooms : field === "area" ? home.building_size_m2 : home.prefecture?.trim() || null, currency: null };
+  });
+  const currenciesUsed = new Set(values.filter((item) => item.value !== null).map((item) => item.currency));
+  if (price && currenciesUsed.size > 1 && (!rates || [...currenciesUsed].some((code) => !code || !(rates.rates[code] > 0)))) return null;
+  const multiplier = direction === "asc" ? 1 : -1;
+  return values.sort((a, b) => {
+    if (a.value === null || b.value === null) return a.value === b.value ? 0 : a.value === null ? 1 : -1;
+    if (typeof a.value === "string" && typeof b.value === "string") return multiplier * a.value.localeCompare(b.value, locale, { sensitivity: "base" });
+    if (typeof a.value !== "number" || typeof b.value !== "number") return 0;
+    const av = price && currenciesUsed.size > 1 && rates && a.currency ? a.value / rates.rates[a.currency] : a.value;
+    const bv = price && currenciesUsed.size > 1 && rates && b.currency ? b.value / rates.rates[b.currency] : b.value;
+    return multiplier * (av - bv);
+  }).map((item) => item.home);
+}

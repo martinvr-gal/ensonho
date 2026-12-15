@@ -10,10 +10,11 @@ import { PrefectureMap } from "./prefecture-map";
 type Content = (typeof supportedLocales)[Locale];
 const prefectures: { id: string; name: string }[] = japan.locations;
 
-export function SearchForm({ content, initialSearch = "", showMap = false }: {
+export function SearchForm({ content, initialSearch = "", showMap = false, action = "/homes#resultados" }: {
   content: Content;
   initialSearch?: string;
   showMap?: boolean;
+  action?: string;
 }) {
   const { currency } = useCurrency();
   const params = new URLSearchParams(initialSearch);
@@ -57,7 +58,7 @@ export function SearchForm({ content, initialSearch = "", showMap = false }: {
     }
   }
 
-  return <form ref={formRef} className={`search-bar${showMap ? " search-bar--map" : ""}`} action="/homes#resultados" method="get" onSubmit={validateSearch} onInput={clearValidity}>
+  return <form ref={formRef} className={`search-bar${showMap ? " search-bar--map" : ""}`} action={action} method="get" onSubmit={validateSearch} onInput={clearValidity}>
     {showMap && <PrefectureMap content={content} selected={prefecture} initialPrefectureView={!!initialSearch && !!params.get("prefecture")} onSelect={searchPrefecture} />}
     <div className="search-fields">
     {params.get("location") && <label>{content.location}<input name="location" defaultValue={params.get("location") || ""} /></label>}

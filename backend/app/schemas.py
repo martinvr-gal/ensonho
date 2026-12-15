@@ -70,7 +70,12 @@ class Listing(ListingCreate):
     status: str = "draft"
     offer_type_id: int
     published_at: datetime | None = None
+    sold_at: datetime | None = None
     created_at: datetime
+    original_sale_price_amount: Decimal | None = None
+    original_sale_price_currency: Currency | None = None
+    original_monthly_rent_amount: Decimal | None = None
+    original_monthly_rent_currency: Currency | None = None
     images: list["ImportedImage"] = Field(default_factory=list)
 
 
@@ -109,6 +114,20 @@ class MessageTemplate(BaseModel):
 class DefaultTemplateVisibility(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool
+
+
+class SubscriptionChange(BaseModel):
+    plan: Literal["free", "benzaiten", "daikokuten"]
+    extra_agents: int = Field(default=0, ge=0, le=2147483647)
+    extra_mega_promotions: int = Field(default=0, ge=0, le=2147483647)
+
+    @model_validator(mode="after")
+    def valid_extras(self):
+        if self.plan == "free" and (self.extra_agents or self.extra_mega_promotions):
+            raise ValueError("O plan gratuíto non admite suplementos")
+        if self.plan == "benzaiten" and self.extra_agents > 5:
+            raise ValueError("Benzaiten admite ata 8 axentes en total")
+        return self
 
 
 class PasswordLogin(BaseModel):
@@ -317,3 +336,5 @@ class CurrentUser(BaseModel):
     name: str | None = None
     can_manage_homes: bool = False
     can_manage_templates: bool = False
+    can_favorite: bool = False
+    can_admin: bool = False

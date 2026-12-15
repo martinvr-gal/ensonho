@@ -6,6 +6,8 @@ import { Header, useLocale } from "../locale";
 import { type supportedLocales } from "../i18n";
 import { useAdminSession } from "../session";
 import { currencies, currencySymbols, formatPrice, type Currency } from "../currency";
+import { useBlockingLoading } from "../loading-overlay";
+import { beginLoading } from "../loading-state";
 
 type Content = (typeof supportedLocales)[keyof typeof supportedLocales];
 
@@ -136,6 +138,7 @@ export default function CandidatesPage() {
   const [archived, setArchived] = useState<HomeListing[]>([]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  useBlockingLoading(busy);
 
   useEffect(() => {
     if (!token) {
@@ -184,6 +187,7 @@ export default function CandidatesPage() {
   }
 
   async function approve(id: string, values: object) {
+    const endLoading = beginLoading();
     setBusy(true);
     try {
       await api(`/api/v1/admin/imports/${id}/approve`, {
@@ -196,7 +200,7 @@ export default function CandidatesPage() {
         await load(token, offset, view);
         setMessage(content.published);
       } catch { setMessage(content.operationError); }
-    } finally { setBusy(false); }
+    } finally { setBusy(false); endLoading(); }
   }
 
   async function page(start: number, status = view) {
@@ -242,7 +246,7 @@ export default function CandidatesPage() {
   }
 
   return <main>
-    <Header locale={locale} changeLocale={changeLocale} admin />
+    <Header locale={locale} changeLocale={changeLocale} />
     <section className="content-section">
       <div className="review-heading">
         <div>
@@ -260,7 +264,7 @@ export default function CandidatesPage() {
         </button>}
       </div>
       {message && <p role="status">{message}</p>}
-      {!ready ? null : !token ? <p>{content.adminRequired} <a className="text-link" href="/admin">{content.adminSignIn}</a></p> : <>
+      {!ready ? null : !token ? <p>{content.adminRequired} <a className="text-link" href="/login?next=%2Fcandidates">{content.signIn}</a></p> : <>
         {!draft && !busy && (view === "pending_review" || !archived.length) && <p>{view === "pending_review" ? content.emptyImports : content.emptyTrash}</p>}
         {draft && view === "pending_review" && <ReviewCard key={draft.import_id} draft={draft} content={content} locale={locale} onApprove={approve} onAction={updateCandidate} working={busy} />}
         {draft && view === "rejected" && <article className="review-card">

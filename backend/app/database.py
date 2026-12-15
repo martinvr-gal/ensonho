@@ -47,6 +47,18 @@ def migrate_sqlite_compatibility(engine) -> None:
                 connection.execute(text("alter table user_profiles add column username varchar(30)"))
         with engine.begin() as connection:
             connection.execute(text("create unique index if not exists user_profiles_username_lower_idx on user_profiles (lower(username))"))
+        if "subscription_plan" not in profile_columns:
+            with engine.begin() as connection:
+                connection.execute(text("alter table user_profiles add column subscription_plan varchar(20) not null default 'free'"))
+                if {"message_templates", "user_roles", "roles"}.issubset(inspect(engine).get_table_names()):
+                    connection.execute(text(
+                        "delete from message_templates where owner_id in "
+                        "(select ur.user_id from user_roles ur join roles r on r.id = ur.role_id where r.name = 'owner')"
+                    ))
+        with engine.begin() as connection:
+            for name in ("extra_agents", "extra_mega_promotions"):
+                if name not in profile_columns:
+                    connection.execute(text(f"alter table user_profiles add column {name} integer not null default 0"))
     if "listing_imports" in inspect(engine).get_table_names():
         import_columns = {column["name"] for column in inspect(engine).get_columns("listing_imports")}
         if "review_deferred_at" not in import_columns:
@@ -78,6 +90,7 @@ def migrate_sqlite_compatibility(engine) -> None:
         "offer_type_id": "integer",
         "house_type_id": "integer",
         "published_at": "datetime",
+        "sold_at": "datetime",
         "construction_year": "integer",
         "garage": "boolean not null default 0",
         "building_size_m2": "float",
@@ -90,6 +103,10 @@ def migrate_sqlite_compatibility(engine) -> None:
         "sale_price_currency": "varchar(3)",
         "monthly_rent_amount": "numeric(18, 2)",
         "monthly_rent_currency": "varchar(3)",
+        "original_sale_price_amount": "numeric(18, 2)",
+        "original_sale_price_currency": "varchar(3)",
+        "original_monthly_rent_amount": "numeric(18, 2)",
+        "original_monthly_rent_currency": "varchar(3)",
     }
 
     with engine.begin() as connection:
@@ -99,6 +116,8 @@ def migrate_sqlite_compatibility(engine) -> None:
 
         connection.execute(text("update listings set sale_price_amount = sale_price_jpy, sale_price_currency = 'JPY' where sale_price_amount is null and sale_price_jpy is not null"))
         connection.execute(text("update listings set monthly_rent_amount = monthly_rent_jpy, monthly_rent_currency = 'JPY' where monthly_rent_amount is null and monthly_rent_jpy is not null"))
+        if "original_sale_price_amount" not in columns:
+            connection.execute(text("update listings set original_sale_price_amount = sale_price_amount, original_sale_price_currency = sale_price_currency, original_monthly_rent_amount = monthly_rent_amount, original_monthly_rent_currency = monthly_rent_currency where status in ('published', 'archived')"))
         connection.execute(
             text("insert or ignore into offer_types (name) values ('sale'), ('rent'), ('both')")
         )

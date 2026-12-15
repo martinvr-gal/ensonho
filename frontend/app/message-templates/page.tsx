@@ -18,6 +18,7 @@ export default function MessageTemplatesPage() {
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [canCustomize, setCanCustomize] = useState(false);
   const [reload, setReload] = useState(0);
   const base = "/api/v1/message-templates";
 
@@ -29,8 +30,9 @@ export default function MessageTemplatesPage() {
     Promise.all([
       api<Template[]>(base, { headers }),
       api<DefaultKey[]>(`${base}/defaults/disabled`, { headers }),
+      api<{ can_customize: boolean }>(`${base}/capabilities`, { headers }),
     ])
-      .then(([result, disabled]) => { if (active) { setTemplates(result); setDisabledDefaults(disabled); setLoaded(true); } })
+      .then(([result, disabled, capabilities]) => { if (active) { setTemplates(result); setDisabledDefaults(disabled); setCanCustomize(capabilities.can_customize); setLoaded(true); } })
       .catch(() => { if (active) setError(true); });
     return () => { active = false; };
   }, [token, session?.canManageTemplates, reload]);
@@ -95,7 +97,7 @@ export default function MessageTemplatesPage() {
       {ready && !session && <p>{content.templateSignIn} <a className="text-link" href="/login?next=%2Fmessage-templates">{content.signIn}</a></p>}
       {session && !session.canManageTemplates && <p>{content.templateOwnerRequired}</p>}
       {session?.canManageTemplates && <>
-        <p>{content.templateManagementHelp}</p>
+        <p>{canCustomize ? content.templateManagementHelp : content.templateFreeHelp}</p>
         {error && <p role="alert">{content.templateError}</p>}
         {!loaded && error && <button className="button button-small" type="button" onClick={() => setReload((value) => value + 1)}>{content.refreshMessages}</button>}
         {!loaded && !error && <p role="status">{content.instagramWorking}</p>}
@@ -103,13 +105,13 @@ export default function MessageTemplatesPage() {
           <h2>{content.templateDefaults}</h2>
           <ul className="template-list">{defaultTemplates(content, templates).map((item) => <li key={item.default_key}>
             <strong>{item.default_key && disabledDefaults.includes(item.default_key) ? <><s>{item.title}</s><span className="sr-only"> — {content.templateDisabled}</span></> : item.title}</strong>
-            <button type="button" className="text-button" disabled={busy} onClick={() => { setEditing(item); setFormOpen(true); setFormKey((version) => version + 1); }}>{content.templateEdit}</button>
+            {canCustomize && <button type="button" className="text-button" disabled={busy} onClick={() => { setEditing(item); setFormOpen(true); setFormKey((version) => version + 1); }}>{content.templateEdit}</button>}
             {item.default_key && <button type="button" className="text-button" disabled={busy}
               onClick={() => item.default_key && void toggleDefault(item.default_key)}>
               {disabledDefaults.includes(item.default_key) ? content.templateEnable : content.templateDisable}
             </button>}
           </li>)}</ul>
-          <h2>{content.templatePersonal}</h2>
+          {canCustomize && <><h2>{content.templatePersonal}</h2>
           <ul className="template-list">{templates.filter((item) => !item.default_key).map((item) => <li key={item.id}>
             <strong>{!item.enabled ? <><s>{item.title}</s><span className="sr-only"> — {content.templateDisabled}</span></> : item.title}</strong>
             <button type="button" className="text-button" disabled={busy} onClick={() => { setEditing(item); setFormOpen(true); setFormKey((version) => version + 1); }}>{content.templateEdit}</button>
@@ -119,6 +121,7 @@ export default function MessageTemplatesPage() {
             <button type="button" className="text-button" disabled={busy} onClick={() => void remove(item)}>{content.templateDelete}</button>
           </li>)}</ul>
           {!formOpen && <button type="button" className="button button-small" disabled={busy} onClick={() => { setEditing(null); setFormOpen(true); setFormKey((version) => version + 1); }}>{content.templateAdd}</button>}
+          </>}
           {formOpen && <form key={formKey} className="review-form" onSubmit={save}>
             <label>{content.templateName}<input name="title" required maxLength={100} defaultValue={editing?.title || ""} /></label>
             <label>{content.templateBody}<textarea name="body" required maxLength={5000} defaultValue={editing?.body || ""} /></label>

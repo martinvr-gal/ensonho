@@ -48,7 +48,7 @@ export default function ProfilePage() {
       setProfile(result);
       setFormVersion((version) => version + 1);
       signIn(token, { name: result.name, email: result.email, can_manage_homes: result.can_manage_homes,
-        can_manage_templates: session?.canManageTemplates });
+        can_manage_templates: session?.canManageTemplates, can_favorite: session?.canFavorite });
       setProfileMessage(content.profileSaved);
     } catch (error) {
       setProfileError(true);

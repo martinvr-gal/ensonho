@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     supabase_service_role_key: SecretStr | None = None
     supabase_storage_bucket: str = "instagram-import-media"
     frontend_url: str = "http://localhost:3000"
+    sold_visibility_days: int = Field(default=7, ge=1)
     instagram_graph_access_token: str | None = None
     instagram_graph_api_version: str = "v27.0"
 

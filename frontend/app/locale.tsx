@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { type Locale, supportedLocales } from "./i18n";
-import { useAdminSession, useSession } from "./session";
+import { useSession } from "./session";
 import { currencies, type Currency, useCurrency } from "./currency";
-import { api, type ConversationSummary } from "./api";
+import { api, type ConversationSummary, type FavoriteAlerts } from "./api";
+import { NotificationBell } from "./notification-bell";
 
 export function useLocale() {
   const [locale, setLocale] = useState<Locale>("gl");
@@ -20,26 +21,33 @@ export function useLocale() {
   return { locale, content: supportedLocales[locale], changeLocale };
 }
 
-export function Header({ locale, changeLocale, admin = false }: {
+export function Header({ locale, changeLocale, onAlertsChange }: {
   locale: Locale;
   changeLocale: (locale: Locale) => void;
-  admin?: boolean;
+  onAlertsChange?: (alerts: FavoriteAlerts | null) => void;
 }) {
   const content = supportedLocales[locale];
   const { currency, changeCurrency } = useCurrency();
-  const webSession = useSession();
-  const adminSession = useAdminSession();
-  const { session, ready, signOut } = admin ? adminSession : webSession;
+  const { session, ready, signOut } = useSession();
   const [menuOpen, setMenuOpen] = useState(false);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [unread, setUnread] = useState<number | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [alerts, setAlerts] = useState<FavoriteAlerts | null>(null);
+  const [alertsError, setAlertsError] = useState(false);
   const [inboxError, setInboxError] = useState(false);
   const [loginUrl, setLoginUrl] = useState("/login");
   const unreadBadge = unread ? (unread > 9 ? "9+" : String(unread)) : "";
+  const favoriteUnread = alerts?.unread || 0;
+  const favoriteBadge = favoriteUnread ? (favoriteUnread > 9 ? "9+" : String(favoriteUnread)) : "";
+  const totalUnread = (unread || 0) + favoriteUnread;
+  const accountBadge = totalUnread ? (totalUnread > 9 ? "9+" : String(totalUnread)) : "";
   const menuRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const navigationRef = useRef<HTMLDivElement>(null);
   const navigationButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => { onAlertsChange?.(alerts); }, [alerts, onAlertsChange]);
 
   function currentLoginUrl() {
     const { pathname, search, hash } = window.location;
@@ -59,8 +67,9 @@ export function Header({ locale, changeLocale, admin = false }: {
   }, []);
 
   useEffect(() => {
-    if (admin || !session?.token) {
+    if (!session?.token || session.canAdmin) {
       setUnread(null);
+      setConversations([]);
       setInboxError(false);
       return;
     }
@@ -71,7 +80,7 @@ export function Header({ locale, changeLocale, admin = false }: {
         const items = await api<ConversationSummary[]>("/api/v1/conversations", {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (active) { setUnread(items.filter((item) => item.unread > 0).length); setInboxError(false); }
+        if (active) { setConversations(items); setUnread(items.filter((item) => item.unread > 0).length); setInboxError(false); }
       } catch {
         if (active) { setUnread(null); setInboxError(true); }
       }
@@ -79,12 +88,44 @@ export function Header({ locale, changeLocale, admin = false }: {
     void refresh();
     window.addEventListener("focus", refresh);
     window.addEventListener("ensonho:messages-changed", refresh);
+    const timer = window.setInterval(refresh, 60_000);
     return () => {
       active = false;
       window.removeEventListener("focus", refresh);
       window.removeEventListener("ensonho:messages-changed", refresh);
+      clearInterval(timer);
     };
-  }, [admin, session?.token]);
+  }, [session?.token, session?.canAdmin]);
+
+  useEffect(() => {
+    setAlerts(null);
+    setAlertsError(false);
+    if (!session?.token || !session.canFavorite) return;
+    let active = true;
+    let request = 0;
+    const token = session.token;
+    async function refresh() {
+      const current = ++request;
+      try {
+        const result = await api<FavoriteAlerts>("/api/v1/favorite-alerts", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (active && current === request) { setAlerts(result); setAlertsError(false); }
+      } catch {
+        if (active && current === request) setAlertsError(true);
+      }
+    }
+    void refresh();
+    window.addEventListener("focus", refresh);
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) setAlerts(null);
+      void refresh();
+    }
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("ensonho:favorite-alerts-changed", refresh);
+    const timer = window.setInterval(refresh, 60_000);
+    return () => { active = false; clearInterval(timer); window.removeEventListener("focus", refresh); window.removeEventListener("pageshow", onPageShow); window.removeEventListener("ensonho:favorite-alerts-changed", refresh); };
+  }, [session?.token, session?.canFavorite]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -129,12 +170,6 @@ export function Header({ locale, changeLocale, admin = false }: {
           </svg>
         </button>
         {navigationOpen && <div id="navigation-menu" className="navigation-menu-popup">
-          {admin ? <>
-            <a href="/admin">{content.administration}</a>
-            <a href="/candidates">{content.review}</a>
-            <a href="/candidates?view=rejected">{content.trash}</a>
-            <a href="/">{content.backToWebsite}</a>
-          </> : <>
             <a href="/">{content.home}</a>
             <a href="/homes">{content.menuHomes}</a>
             <a href="/info/buying">{content.guideBuying}</a>
@@ -144,11 +179,10 @@ export function Header({ locale, changeLocale, admin = false }: {
             <a href="/info/faq">{content.guideFaq}</a>
             <a href="/info/contact">{content.guideContact}</a>
             <a href="/info/about">{content.guideAbout}</a>
-          </>}
         </div>}
       </div>
-      <a className="brand" href={admin ? "/admin" : "/"}>
-        <span>{content.appName}{admin ? " Admin" : ""}</span>
+      <a className="brand" href="/">
+        <span>{content.appName}</span>
         <span className="brand-japanese" lang="ja">夢の家</span>
       </a>
     </div>
@@ -167,21 +201,32 @@ export function Header({ locale, changeLocale, admin = false }: {
           {currencies.map((code) => <option key={code} value={code}>{code}</option>)}
         </select>
       </label>
-      {ready && (session ? <div className="account-menu" ref={menuRef}>
+      {!ready ? <span className="header-loading" role="status">{content.loading}</span> : (session ? <>
+      <NotificationBell token={session.token} conversations={conversations} inboxError={inboxError || alertsError}
+        alerts={alerts} setAlerts={setAlerts} locale={locale} />
+      <div className="account-menu" ref={menuRef}>
         <button ref={buttonRef} className="button button-small" type="button" aria-expanded={menuOpen}
-          aria-controls="account-menu" onClick={() => setMenuOpen(!menuOpen)}>{session.name}{unreadBadge ? ` (${unreadBadge})` : ""}</button>
+          aria-controls="account-menu" onClick={() => setMenuOpen(!menuOpen)}>{session.name}{accountBadge ? ` (${accountBadge})` : ""}</button>
         {menuOpen && <div id="account-menu" className="account-menu-popup">
-          {!admin && <a href="/profile">{content.profile}</a>}
-          {!admin && <a href="/messages" aria-label={unread ? `${content.inbox} — ${content.unreadConversations}: ${unread}` : undefined}>{content.inbox}{unreadBadge ? ` (${unreadBadge})` : ""}</a>}
-          {!admin && session.canManageTemplates && <a href="/message-templates">{content.templatesTitle}</a>}
-          {!admin && inboxError && <p role="status">{content.inboxError}</p>}
-          {!admin && session.canManageHomes && <a href="/owner">{content.ownerPanel}</a>}
-          {!admin && session.canManageHomes && <a href="/owner/new">{content.registerHome}</a>}
-          <button type="button" onClick={() => { signOut(); window.location.assign("/"); }}>{admin ? content.adminSignOut : content.logout}</button>
+          <a href="/profile">{content.profile}</a>
+          {session.canAdmin && <a href="/admin/subscriptions">{content.subscriptionsTitle}</a>}
+          {!session.canAdmin && <a href="/messages" aria-label={unread ? `${content.inbox} — ${content.unreadConversations}: ${unread}` : undefined}>{content.inbox}{unreadBadge ? ` (${unreadBadge})` : ""}</a>}
+          {session.canFavorite && <a href="/homes?favorites=1"
+            aria-label={favoriteUnread ? `${content.myFavorites} — ${content.unreadFavoriteAlerts}: ${favoriteUnread}` : undefined}>{content.myFavorites}{favoriteBadge ? ` (${favoriteBadge})` : ""}</a>}
+          {session.canManageTemplates && <a href="/message-templates">{content.templatesTitle}</a>}
+          {(inboxError || alertsError) && <p role="status">{content.inboxError}</p>}
+          {session.canManageHomes && <a href="/owner">{content.ownerPanel}</a>}
+          {session.canManageHomes && <a href="/owner/subscription">{content.mySubscription}</a>}
+          {session.canManageHomes && <a href="/owner/new">{content.registerHome}</a>}
+          {session.canAdmin && <>
+            <a href="/candidates">{content.review}</a>
+            <a href="/candidates?view=rejected">{content.trash}</a>
+          </>}
+          <button type="button" onClick={() => { signOut(); window.dispatchEvent(new Event("ensonho:navigation-start")); window.location.assign("/"); }}>{content.logout}</button>
         </div>}
-      </div> : <a className="button button-small" href={admin ? "/admin" : loginUrl}
-        onPointerDown={(event) => { if (!admin) event.currentTarget.href = currentLoginUrl(); }}
-        onKeyDown={(event) => { if (!admin) event.currentTarget.href = currentLoginUrl(); }}>{content.signIn}</a>)}
+      </div></> : <a className="button button-small" href={loginUrl}
+        onPointerDown={(event) => { event.currentTarget.href = currentLoginUrl(); }}
+        onKeyDown={(event) => { event.currentTarget.href = currentLoginUrl(); }}>{content.signIn}</a>)}
     </nav>
   </header>;
 }

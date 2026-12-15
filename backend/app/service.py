@@ -1,19 +1,26 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import logging
 import re
 from uuid import uuid4
+from xml.etree.ElementTree import ParseError
 
 import httpx
-from sqlalchemy import case, delete, func, select, text, update
+from sqlalchemy import case, delete, func, or_, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .config import Settings, get_settings
 from .database import Base, build_session_factory, migrate_sqlite_compatibility
+from .exchange_rates import get_exchange_rates, is_price_drop_for_alert
 from .import_parser import parse_candidate
 from .models import (
     ConversationRecord,
+    FavoriteRecord,
+    FavoriteAlertRecord,
     HouseTypeRecord,
     InstagramSourceOwnerRecord,
     ListingImportMediaRecord,
@@ -27,8 +34,9 @@ from .models import (
     UserRecord,
     UserRoleRecord,
 )
-from .media_storage import MediaStorageError, SupabaseMediaStorage
+from .media_storage import SIGNED_URL_TTL_SECONDS, MediaStorageError, SupabaseMediaStorage
 from .schemas import ImportedDraft, ImportedImage, InstagramImportRequest, InstagramPostLink, Listing, ListingCreate, Profile, ProfileUpdate
+from .subscriptions import subscription_summary
 
 HOUSE_TYPES = (
     "Detached house / 一戸建て (ikkodate)",
@@ -37,6 +45,8 @@ HOUSE_TYPES = (
     "Other dwelling / その他",
     "Unclassified",
 )
+
+logger = logging.getLogger(__name__)
 
 ROOM_TYPES = (
     "Bedroom / Dormitorio (寝室)",
@@ -82,7 +92,7 @@ class ListingService:
         else:
             Base.metadata.create_all(self._engine, tables=[
                 table for table in Base.metadata.sorted_tables
-                if table.name not in {"conversations", "conversation_messages", "conversation_status_history", "message_templates", "disabled_default_templates"}
+                if table.name not in {"conversations", "conversation_messages", "conversation_status_history", "message_templates", "disabled_default_templates", "favorite_listings", "favorite_alerts"}
             ])
         migrate_sqlite_compatibility(self._engine)
         self._seed_reference_data()
@@ -110,6 +120,183 @@ class ListingService:
                 .join(RoleRecord, RoleRecord.id == UserRoleRecord.role_id)
                 .where(UserRoleRecord.user_id == user_id, RoleRecord.name == role)
             ) is not None
+
+    def advertiser_subscriptions(self) -> list[dict]:
+        with self._session_factory() as session:
+            users = session.execute(select(UserRecord.id, UserRecord.name, UserRecord.username,
+                                           UserRecord.subscription_plan, UserRecord.extra_agents, UserRecord.extra_mega_promotions)
+                .join(UserRoleRecord, UserRoleRecord.user_id == UserRecord.id)
+                .join(RoleRecord, RoleRecord.id == UserRoleRecord.role_id)
+                .where(RoleRecord.name == "owner")
+                .order_by(UserRecord.name, UserRecord.id)).all()
+            return [{"id": user.id, "name": user.name, "username": user.username,
+                     "plan": user.subscription_plan, "extra_agents": user.extra_agents,
+                     "extra_mega_promotions": user.extra_mega_promotions} for user in users]
+
+    def advertiser_subscription(self, user_id: str) -> dict | None:
+        with self._session_factory() as session:
+            user = session.get(UserRecord, user_id)
+            if user is None:
+                return None
+            return subscription_summary(user.subscription_plan, user.extra_agents, user.extra_mega_promotions)
+
+    def set_advertiser_subscription(self, user_id: str, plan: str, extra_agents: int, extra_mega_promotions: int) -> bool:
+        with self._session_factory() as session:
+            user = session.scalar(select(UserRecord).join(UserRoleRecord, UserRoleRecord.user_id == UserRecord.id)
+                .join(RoleRecord, RoleRecord.id == UserRoleRecord.role_id)
+                .where(UserRecord.id == user_id, RoleRecord.name == "owner").with_for_update())
+            if user is None:
+                return False
+            user.subscription_plan = plan
+            user.extra_agents = extra_agents
+            user.extra_mega_promotions = extra_mega_promotions
+            session.commit()
+            return True
+
+    def can_favorite(self, user_id: str) -> bool:
+        with self._session_factory() as session:
+            return session.scalar(select(UserRoleRecord.user_id)
+                .join(RoleRecord, RoleRecord.id == UserRoleRecord.role_id)
+                .join(UserRecord, UserRecord.id == UserRoleRecord.user_id)
+                .where(UserRoleRecord.user_id == user_id, RoleRecord.name == "client",
+                       UserRecord.state == "active")) is not None
+
+    def favorite_ids(self, user_id: str) -> list[str]:
+        with self._session_factory() as session:
+            return list(session.scalars(select(FavoriteRecord.listing_id)
+                .join(ListingRecord, ListingRecord.id == FavoriteRecord.listing_id)
+                .where(FavoriteRecord.user_id == user_id, self._public_listing_condition())
+                .order_by(FavoriteRecord.created_at.desc(), FavoriteRecord.listing_id)))
+
+    @staticmethod
+    def _public_listing_condition():
+        cutoff = datetime.now(UTC) - timedelta(days=get_settings().sold_visibility_days)
+        return or_(ListingRecord.status == "published",
+                   (ListingRecord.status == "sold") & (ListingRecord.sold_at > cutoff))
+
+    @staticmethod
+    def _create_alerts(session, record, kind: str, now: datetime, **values) -> None:
+        users = session.scalars(select(FavoriteRecord.user_id).where(
+            FavoriteRecord.listing_id == record.id
+        )).all()
+        session.add_all([FavoriteAlertRecord(
+            id=str(uuid4()), user_id=user_id, listing_key=record.id,
+            listing_title=record.title, kind=kind, created_at=now, **values,
+        ) for user_id in users])
+
+    def favorite_alerts(self, user_id: str) -> dict:
+        with self._session_factory() as session:
+            has_pending = session.scalar(select(FavoriteAlertRecord.id).where(
+                FavoriteAlertRecord.user_id == user_id, FavoriteAlertRecord.kind == "pending_price",
+            ).limit(1)) is not None
+        pending_error = False
+        if has_pending:
+            try:
+                rates = get_exchange_rates()["rates"]
+            except (httpx.HTTPError, ValueError, ParseError) as error:
+                logger.warning("Non foi posible calcular avisos de cambio de moeda: %s", error)
+                pending_error = True
+            else:
+                with self._session_factory() as session:
+                    pending = session.scalars(select(FavoriteAlertRecord).where(
+                        FavoriteAlertRecord.user_id == user_id,
+                        FavoriteAlertRecord.kind == "pending_price",
+                    ).with_for_update()).all()
+                    for alert in pending:
+                        drop = is_price_drop_for_alert(
+                            alert.previous_amount, alert.previous_currency,
+                            alert.current_amount, alert.current_currency, rates,
+                        )
+                        if drop is None:
+                            pending_error = True
+                        elif drop:
+                            alert.kind = "price_drop"
+                        else:
+                            session.delete(alert)
+                    session.commit()
+        with self._session_factory() as session:
+            visible = session.scalars(select(FavoriteAlertRecord).where(
+                FavoriteAlertRecord.user_id == user_id,
+                FavoriteAlertRecord.kind != "pending_price",
+                FavoriteAlertRecord.deleted_at.is_(None),
+            ).order_by(FavoriteAlertRecord.created_at.desc(), FavoriteAlertRecord.id)).all()
+            unread = session.scalar(select(func.count()).select_from(FavoriteAlertRecord).where(
+                FavoriteAlertRecord.user_id == user_id,
+                FavoriteAlertRecord.kind != "pending_price",
+                FavoriteAlertRecord.read_at.is_(None),
+            ))
+            unread_listing_ids = list(session.scalars(select(FavoriteAlertRecord.listing_key).where(
+                FavoriteAlertRecord.user_id == user_id,
+                FavoriteAlertRecord.kind != "pending_price",
+                FavoriteAlertRecord.read_at.is_(None),
+            ).distinct()))
+            unread_reasons = session.execute(select(
+                FavoriteAlertRecord.listing_key, FavoriteAlertRecord.kind,
+            ).where(
+                FavoriteAlertRecord.user_id == user_id,
+                FavoriteAlertRecord.kind != "pending_price",
+                FavoriteAlertRecord.read_at.is_(None),
+            ).distinct()).all()
+            return {"items": [{
+                "id": item.id, "listing_id": item.listing_key, "listing_title": item.listing_title,
+                "kind": item.kind, "price_kind": item.price_kind,
+                "previous_amount": item.previous_amount, "previous_currency": item.previous_currency,
+                "current_amount": item.current_amount, "current_currency": item.current_currency,
+                "created_at": item.created_at, "read_at": item.read_at,
+            } for item in visible], "unread": unread, "unread_listing_ids": unread_listing_ids,
+                "unread_reasons": [{"listing_id": listing_id, "kind": kind} for listing_id, kind in unread_reasons],
+                "pending_error": pending_error}
+
+    def read_listing_alerts(self, user_id: str, listing_id: str) -> bool:
+        with self._session_factory() as session:
+            favorite = session.scalar(select(FavoriteRecord.listing_id).where(
+                FavoriteRecord.user_id == user_id, FavoriteRecord.listing_id == listing_id,
+            ))
+            if favorite is None:
+                return False
+            now = datetime.now(UTC)
+            session.execute(update(FavoriteAlertRecord).where(
+                FavoriteAlertRecord.user_id == user_id,
+                FavoriteAlertRecord.listing_key == listing_id,
+                FavoriteAlertRecord.kind != "pending_price",
+                FavoriteAlertRecord.created_at <= now,
+            ).values(read_at=func.coalesce(FavoriteAlertRecord.read_at, now),
+                     deleted_at=func.coalesce(FavoriteAlertRecord.deleted_at, now)))
+            session.commit()
+            return True
+
+    def update_favorite_alert(self, user_id: str, alert_id: str | None, action: str) -> bool:
+        with self._session_factory() as session:
+            query = update(FavoriteAlertRecord).where(
+                FavoriteAlertRecord.user_id == user_id, FavoriteAlertRecord.kind != "pending_price",
+            )
+            if alert_id is not None:
+                query = query.where(FavoriteAlertRecord.id == alert_id, FavoriteAlertRecord.deleted_at.is_(None))
+            if action == "read":
+                query = query.values(read_at=func.coalesce(FavoriteAlertRecord.read_at, datetime.now(UTC)))
+            else:
+                query = query.values(deleted_at=datetime.now(UTC))
+            result = session.execute(query)
+            session.commit()
+            return alert_id is None or result.rowcount > 0
+
+    def add_favorite(self, user_id: str, listing_id: str) -> bool:
+        with self._session_factory() as session:
+            listing = session.scalar(select(ListingRecord.id).where(
+                ListingRecord.id == listing_id, ListingRecord.status == "published").with_for_update())
+            if listing is None:
+                return False
+            insert = sqlite_insert if self._engine.dialect.name == "sqlite" else pg_insert
+            session.execute(insert(FavoriteRecord).values(user_id=user_id, listing_id=listing_id,
+                created_at=datetime.now(UTC)).on_conflict_do_nothing(index_elements=["user_id", "listing_id"]))
+            session.commit()
+            return True
+
+    def remove_favorite(self, user_id: str, listing_id: str) -> None:
+        with self._session_factory() as session:
+            session.execute(delete(FavoriteRecord).where(
+                FavoriteRecord.user_id == user_id, FavoriteRecord.listing_id == listing_id))
+            session.commit()
 
     def user_name(self, user_id: str) -> str | None:
         with self._session_factory() as session:
@@ -169,10 +356,22 @@ class ListingService:
             ))
 
     def list(self, media_storage=None, listing_id: str | None = None,
-             owner_id: str | None = None, status: str | None = "published") -> list[Listing]:
+             owner_id: str | None = None, status: str | None = "published", viewer_id: str | None = None) -> list[Listing]:
         with self._session_factory() as session:
             query = select(ListingRecord)
-            if status is not None:
+            is_admin = False
+            if status == "published":
+                public = self._public_listing_condition()
+                if viewer_id and listing_id:
+                    is_admin = session.scalar(select(UserRoleRecord.user_id).join(
+                        RoleRecord, RoleRecord.id == UserRoleRecord.role_id
+                    ).where(UserRoleRecord.user_id == viewer_id, RoleRecord.name == "admin")) is not None
+                    private_sold = ListingRecord.status == "sold"
+                    if not is_admin:
+                        private_sold = private_sold & (ListingRecord.owner_id == viewer_id)
+                    public = or_(public, private_sold)
+                query = query.where(public)
+            elif status is not None:
                 query = query.where(ListingRecord.status == status)
             if owner_id is not None:
                 query = query.where(ListingRecord.owner_id == owner_id)
@@ -206,13 +405,33 @@ class ListingService:
             ).all() if by_id else []
             if media and media_storage is None:
                 raise InstagramImportConfigurationError("O almacenamento de imaxes non está configurado")
-            for start in range(0, len(media), 100):
-                batch = media[start:start + 100]
-                urls = media_storage.create_signed_urls([item.storage_path for item in batch])
-                for item, url in zip(batch, urls):
-                    by_id[item.listing_id].images.append(
-                        ImportedImage(position=item.position, media_type=item.media_type, url=url)
-                    )
+            records_by_id = {record.id: record for record in records}
+            groups = {}
+            for item in media:
+                record = records_by_id[item.listing_id]
+                key = record.id if record.status == "sold" else None
+                groups.setdefault(key, []).append(item)
+            for key, items in groups.items():
+                for start in range(0, len(items), 100):
+                    batch = items[start:start + 100]
+                    expires_in = SIGNED_URL_TTL_SECONDS
+                    if key:
+                        record = records_by_id[key]
+                        sold_at = record.sold_at
+                        if sold_at.tzinfo is None:
+                            sold_at = sold_at.replace(tzinfo=UTC)
+                        remaining = (sold_at + timedelta(days=get_settings().sold_visibility_days) - datetime.now(UTC)).total_seconds()
+                        if remaining <= 0 and not (is_admin or (viewer_id and record.owner_id == viewer_id) or owner_id == record.owner_id):
+                            continue
+                        if 0 < remaining < SIGNED_URL_TTL_SECONDS:
+                            expires_in = int(remaining)
+                            if expires_in < 1:
+                                continue
+                    urls = media_storage.create_signed_urls([item.storage_path for item in batch], expires_in=expires_in)
+                    for item, url in zip(batch, urls):
+                        by_id[item.listing_id].images.append(
+                            ImportedImage(position=item.position, media_type=item.media_type, url=url)
+                        )
             return listings
 
     def edit_owned(self, listing_id: str, owner_id: str, payload: ListingCreate) -> bool:
@@ -231,28 +450,53 @@ class ListingService:
                 select(OfferTypeRecord.id).where(OfferTypeRecord.name == payload.mode.value)
             )
             values["updated_at"] = datetime.now(UTC)
+            if record.status == "published":
+                for prefix in ("sale_price", "monthly_rent"):
+                    previous, previous_currency = getattr(record, f"{prefix}_amount"), getattr(record, f"{prefix}_currency")
+                    current, currency = values[f"{prefix}_amount"], values[f"{prefix}_currency"]
+                    if previous is None or current is None or not previous_currency or not currency:
+                        continue
+                    drop = is_price_drop_for_alert(previous, previous_currency, current, currency, None)
+                    if drop is False:
+                        continue
+                    self._create_alerts(session, record, "price_drop" if drop else "pending_price",
+                        values["updated_at"], price_kind=prefix, previous_amount=previous,
+                        previous_currency=previous_currency, current_amount=current, current_currency=currency)
             for name, value in values.items():
                 setattr(record, name, value)
+            self._capture_original_prices(record)
             session.commit()
             return True
 
     def change_status(self, listing_id: str, expected: str, target: str, owner_id: str | None = None) -> bool:
         with self._session_factory() as session:
-            query = update(ListingRecord).where(ListingRecord.id == listing_id, ListingRecord.status == expected)
+            query = select(ListingRecord).where(ListingRecord.id == listing_id, ListingRecord.status == expected)
             if owner_id is not None:
                 query = query.where(ListingRecord.owner_id == owner_id)
-            result = session.execute(query.values(status=target, updated_at=datetime.now(UTC)))
+            record = session.scalar(query.with_for_update())
+            if record is None:
+                return False
+            if target == "sold" and record.mode == "rent":
+                return False
+            now = datetime.now(UTC)
+            if expected == "published" and target in ("sold", "archived"):
+                self._create_alerts(session, record, "sold" if target == "sold" else "unavailable", now)
+            record.status = target
+            record.sold_at = now if target == "sold" else None
+            record.updated_at = now
             session.commit()
-            return result.rowcount == 1
+            return True
 
     def delete_owned(self, listing_id: str, owner_id: str, media_storage=None) -> bool:
         with self._session_factory() as session:
             record = session.scalar(select(ListingRecord).where(
                 ListingRecord.id == listing_id, ListingRecord.owner_id == owner_id,
-                ListingRecord.status.in_(("published", "archived")),
+                ListingRecord.status.in_(("published", "archived", "sold")),
             ).with_for_update())
             if record is None:
                 return False
+            if record.status == "published":
+                self._create_alerts(session, record, "unavailable", datetime.now(UTC))
             paths = session.scalars(select(ListingMediaRecord.storage_path).where(
                 ListingMediaRecord.listing_id == listing_id
             )).all()
@@ -268,6 +512,7 @@ class ListingService:
                 session.execute(update(ConversationRecord).where(
                     ConversationRecord.listing_id == listing_id
                 ).values(listing_id=None))
+                session.execute(delete(FavoriteRecord).where(FavoriteRecord.listing_id == listing_id))
             session.execute(delete(RoomRecord).where(RoomRecord.listing_id == listing_id))
             session.execute(delete(ListingMediaRecord).where(ListingMediaRecord.listing_id == listing_id))
             session.delete(record)
@@ -301,6 +546,7 @@ class ListingService:
                 mode=payload.mode.value, offer_type_id=offer_type_id, house_type_id=house_type_id,
                 **payload.model_dump(exclude={"mode", "prefecture", "city", "house_type_id"}),
             )
+            self._capture_original_prices(listing)
             session.add(listing)
             session.flush()
             for item in session.scalars(
@@ -358,6 +604,8 @@ class ListingService:
                     exclude={"mode", "prefecture", "city", "house_type_id"}
                 ),
             )
+            if published:
+                self._capture_original_prices(record)
             session.add(record)
             session.flush()
             for position, path in enumerate(images or []):
@@ -367,6 +615,13 @@ class ListingService:
             result = self._to_schema(record)
             session.commit()
             return result
+
+    @staticmethod
+    def _capture_original_prices(record: ListingRecord) -> None:
+        for prefix in ("sale_price", "monthly_rent"):
+            if getattr(record, f"original_{prefix}_amount") is None:
+                setattr(record, f"original_{prefix}_amount", getattr(record, f"{prefix}_amount"))
+                setattr(record, f"original_{prefix}_currency", getattr(record, f"{prefix}_currency"))
 
     @staticmethod
     def _to_schema(record: ListingRecord) -> Listing:

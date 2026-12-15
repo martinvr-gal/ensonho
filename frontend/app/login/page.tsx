@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "../api";
 import { Header, useLocale } from "../locale";
-import { useSession } from "../session";
+import { useSession, type User } from "../session";
 import { beginGoogleSignIn, safeNext } from "../google-auth";
+import { beginLoading } from "../loading-state";
 
 export default function LoginPage() {
   const { locale, content, changeLocale } = useLocale();
@@ -14,6 +15,9 @@ export default function LoginPage() {
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [googleError, setGoogleError] = useState(false);
+  const endLoading = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => { endLoading.current?.(); }, []);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.hash.slice(1)).get("type") === "signup") {
@@ -27,26 +31,42 @@ export default function LoginPage() {
     const data = new FormData(form);
     setBusy(true);
     setError(false);
+    endLoading.current = beginLoading();
     try {
       const result = await api<{ access_token: string }>("/api/v1/auth/login", {
         method: "POST", body: JSON.stringify({ email: data.get("email"), password: data.get("password") }),
       });
-      const user = await api<{ name: string | null; email: string | null }>("/api/v1/auth/me", {
+      const user = await api<User>("/api/v1/auth/me", {
         headers: { Authorization: `Bearer ${result.access_token}` },
       });
       form.reset();
       signIn(result.access_token, user);
       const next = new URLSearchParams(window.location.search).get("next");
-      router.push(safeNext(next));
-    } catch { setError(true); }
-    finally { setBusy(false); }
+      const destination = safeNext(next);
+      if (new URL(destination, window.location.origin).pathname === window.location.pathname) {
+        window.location.assign(destination);
+      } else {
+        router.push(destination);
+      }
+    } catch {
+      endLoading.current?.();
+      endLoading.current = null;
+      setError(true);
+      setBusy(false);
+    }
   }
 
   async function googleSignIn() {
     setBusy(true);
     setGoogleError(false);
+    endLoading.current = beginLoading();
     try { await beginGoogleSignIn(new URLSearchParams(window.location.search).get("next")); }
-    catch { setGoogleError(true); setBusy(false); }
+    catch {
+      endLoading.current?.();
+      endLoading.current = null;
+      setGoogleError(true);
+      setBusy(false);
+    }
   }
 
   return <main>

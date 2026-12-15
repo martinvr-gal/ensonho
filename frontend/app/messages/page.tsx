@@ -146,6 +146,11 @@ export default function MessagesPage() {
   useEffect(() => { void load(); return () => { generation.current++; }; }, [load]);
 
   useEffect(() => {
+    window.addEventListener("ensonho:notifications-read", load);
+    return () => window.removeEventListener("ensonho:notifications-read", load);
+  }, [load]);
+
+  useEffect(() => {
     const listingId = detail?.listing_id;
     setListingPhoto(null);
     setListingPhotoError(false);
@@ -214,7 +219,7 @@ export default function MessagesPage() {
         const headers = { Authorization: `Bearer ${token}` };
         await api(`/api/v1/conversations/${encodeURIComponent(conversationId)}/read`, {
           method: "POST", headers, body: JSON.stringify({ message_ids: ids }),
-        });
+        }, { background: true });
         const list = await api<ConversationSummary[]>("/api/v1/conversations", { headers });
         if (request !== generation.current) return;
         setDetail((current) => current && current.id === selected ? {

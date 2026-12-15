@@ -98,7 +98,7 @@ class SupabaseMediaStorage:
             raise MediaStorageError("Supabase Storage non devolveu unha URL asinada válida")
         return urljoin(f"{self._base_url}/storage/v1/", signed_path.lstrip("/"))
 
-    def create_signed_urls(self, object_paths: list[str]) -> list[str]:
+    def create_signed_urls(self, object_paths: list[str], expires_in: int = SIGNED_URL_TTL_SECONDS) -> list[str]:
         if not object_paths:
             return []
         url = f"{self._base_url}/storage/v1/object/sign/{quote(self._bucket, safe='')}"
@@ -106,7 +106,7 @@ class SupabaseMediaStorage:
             with httpx.Client(timeout=20, transport=self._transport) as client:
                 response = client.post(
                     url, headers=self._headers("application/json"),
-                    json={"expiresIn": SIGNED_URL_TTL_SECONDS, "paths": object_paths},
+                    json={"expiresIn": expires_in, "paths": object_paths},
                 )
                 response.raise_for_status()
                 items = response.json()

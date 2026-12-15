@@ -1,6 +1,7 @@
 from sqlalchemy import (
     Boolean,
     Column,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -29,6 +30,11 @@ class UUIDString(TypeDecorator):
 
 class UserRecord(Base):
     __tablename__ = "user_profiles"
+    __table_args__ = (
+        CheckConstraint("subscription_plan in ('free', 'benzaiten', 'daikokuten')", name="user_profiles_subscription_plan_check"),
+        CheckConstraint("extra_agents >= 0 and extra_mega_promotions >= 0", name="user_profiles_subscription_extras_check"),
+        CheckConstraint("(subscription_plan != 'free' or (extra_agents = 0 and extra_mega_promotions = 0)) and (subscription_plan != 'benzaiten' or extra_agents <= 5)", name="user_profiles_subscription_limits_check"),
+    )
 
     id = Column(UUIDString(), primary_key=True)
     name = Column(String(120), nullable=False)
@@ -38,6 +44,9 @@ class UserRecord(Base):
     phone_number = Column(String(40), nullable=True)
     instagram_username = Column(String(30), nullable=True)
     state = Column(String(30), nullable=False, default="active")
+    subscription_plan = Column(String(20), nullable=False, server_default="free")
+    extra_agents = Column(Integer, nullable=False, server_default="0")
+    extra_mega_promotions = Column(Integer, nullable=False, server_default="0")
     created_at = Column(DateTime(timezone=True), nullable=False)
 
 
@@ -96,7 +105,12 @@ class ListingRecord(Base):
     sale_price_currency = Column(String(3), nullable=True)
     monthly_rent_amount = Column(Numeric(18, 2), nullable=True)
     monthly_rent_currency = Column(String(3), nullable=True)
+    original_sale_price_amount = Column(Numeric(18, 2), nullable=True)
+    original_sale_price_currency = Column(String(3), nullable=True)
+    original_monthly_rent_amount = Column(Numeric(18, 2), nullable=True)
+    original_monthly_rent_currency = Column(String(3), nullable=True)
     published_at = Column(DateTime(timezone=True), nullable=True)
+    sold_at = Column(DateTime(timezone=True), nullable=True)
     construction_year = Column(Integer, nullable=True)
     garage = Column(Boolean, nullable=False, default=False)
     building_size_m2 = Column(Float, nullable=True)
@@ -106,6 +120,32 @@ class ListingRecord(Base):
     storage_size_m2 = Column(Float, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class FavoriteRecord(Base):
+    __tablename__ = "favorite_listings"
+
+    user_id = Column(ForeignKey("user_profiles.id", ondelete="CASCADE"), primary_key=True)
+    listing_id = Column(ForeignKey("listings.id", ondelete="CASCADE"), primary_key=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class FavoriteAlertRecord(Base):
+    __tablename__ = "favorite_alerts"
+
+    id = Column(UUIDString(), primary_key=True)
+    user_id = Column(ForeignKey("user_profiles.id", ondelete="CASCADE"), nullable=False)
+    listing_key = Column(UUIDString(), nullable=False)
+    listing_title = Column(String(160), nullable=False)
+    kind = Column(String(30), nullable=False)
+    price_kind = Column(String(20), nullable=True)
+    previous_amount = Column(Numeric(18, 2), nullable=True)
+    previous_currency = Column(String(3), nullable=True)
+    current_amount = Column(Numeric(18, 2), nullable=True)
+    current_currency = Column(String(3), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class RoomRecord(Base):

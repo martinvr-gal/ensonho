@@ -62,8 +62,7 @@ En bases existentes, executa `database/migrations/014_exclusive_advertiser_role.
 para actualizar os roles e os novos rexistros de anunciantes.
 Configura `<FRONTEND_URL>/login` nas URL de redirección permitidas de Supabase
 Auth para os correos de confirmación. O acceso está dispoñible en `/login` e
-acepta correo ou nome de usuario de Ensoño; o acceso de administración acepta
-os mesmos identificadores e mantén a sesión independente. A sesión da web principal
+acepta correo ou nome de usuario de Ensoño, tamén para a conta súper. A sesión
 compártese entre pestanas abertas, sen gardala permanentemente no navegador.
 En bases existentes
 executa `database/migrations/005_usernames_and_source_owners.sql`; para perfís
@@ -97,9 +96,63 @@ previos reciben o propietario técnico `legacy` durante a migración automática
 
 ### Mensaxería
 
+Cada ficha permite compartir un enlace compacto do propio sitio (`/v/…`), sen
+servizos externos nin datos adicionais na base. Usa o menú de compartir do
+dispositivo cando está dispoñible; se non, ofrece o enlace para copialo.
+O enlace usa o dominio actual, que debe ser accesible para quen o reciba.
+
+As baixadas calcúlanse respecto do primeiro prezo rexistrado ao publicar (ou do
+primeiro prezo indicado máis tarde), separadamente para venda e alugueiro. Para
+vivendas xa existentes, a migración `database/migrations/015_original_listing_prices.sql`
+toma o prezo actual como referencia, xa que o anterior non está dispoñible.
+A ficha mostra tamén ese primeiro prezo na moeda na que foi rexistrado.
+
+As subscricións dos anunciantes asígnanse manualmente desde a conta súper:
+Gratuíta, Benzaiten ou Daikokuten. Os anunciantes novos comezan no plan
+gratuíto, que permite usar respostas predeterminadas pero non personalizalas
+nin crear respostas propias. Os plans de pagamento permiten ambas as cousas.
+Ao baixar ao plan gratuíto, os modelos personalizados deixan de estar
+dispoñibles, sen borralos. A conta súper pode rexistrar suplementos de axentes
+e mega promocións desde a ventá de cada anunciante; Benzaiten admite ata cinco axentes adicionais. Non hai pagamentos integrados e os límites de
+axentes e promocións aplicaranse cando se implementen esas funcionalidades.
+En bases existentes, executa `database/migrations/018_advertiser_subscriptions.sql`;
+esta migración asigna o plan gratuíto aos anunciantes e elimina os seus
+modelos personalizados anteriores, incluídas modificacións dos predeterminados.
+Se cambia a moeda, compáranse os importes cos tipos de cambio actuais; sen eles
+non se mostra a porcentaxe. Esta pode variar ao cambiar os tipos de cambio.
+As contas cliente poden marcar vivendas publicadas como favoritas e consultalas
+en «As miñas favoritas». As arquivadas ocúltanse ata que se volvan publicar.
+As favoritas pódense ordenar por prezo de venda ou alugueiro, habitacións,
+superficie e prefectura. Os valores ausentes aparecen ao final; para comparar
+prezos de distintas moedas son necesarios os tipos de cambio.
+Ao iniciar unha nova conversa, a vivenda engádese automaticamente ás favoritas
+do cliente; se este a retira, as seguintes mensaxes non a volven engadir.
+En bases existentes, executa `database/migrations/016_favorite_listings.sql`.
+A campá presenta xuntas as conversas con mensaxes sen ler e os avisos de favoritas,
+ordenados pola actividade máis recente. O menú de conta amosa os contadores
+separados para mensaxería e avisos de favoritas sen ler.
+Estes avisan de baixadas respecto do prezo inmediatamente anterior, vendas e
+vivendas non dispoñibles. Na mesma moeda notifícase calquera baixada; se cambia
+a moeda, só as superiores ao 5 %. Se faltan tipos de cambio, o aviso queda
+pendente e calcúlase co tipo dispoñible ao consultar de novo as notificacións.
+Este límite non afecta á porcentaxe visible xunto ao prezo. Abrir un aviso
+márcao como lido; borralo sen abrilo ocúltao pero mantén o contador e o sinal
+na vivenda favorita ata usar «Marcar todos os avisos como lidos». Esta acción
+tamén marca como lidas todas as mensaxes recibidas pendentes.
+Ao entrar nunha vivenda desde favoritas, os seus avisos quedan lidos e
+retíranse da campá, incluídos os que xa se ocultaran previamente.
+
+O anunciante pode marcar unha vivenda en venda como vendida. Segue visible
+durante sete días e despois só poden acceder a ela o seu anunciante e a conta
+súper; tamén deixa de aparecer nas favoritas. `SOLD_VISIBILITY_DAYS` permite
+configurar ese prazo en días (mínimo 1). Os enlaces asinados das imaxes de vivendas vendidas
+que se entreguen durante ese prazo caducan como máximo ao finalizar este.
+En bases existentes, executa `database/migrations/017_favorite_alerts_sold.sql`.
+
 Unha persoa con conta pode contactar desde unha vivenda publicada cun anunciante
 identificado. Créase unha conversa por comprador e vivenda; as respostas, o
-primeiro contacto e os cambios de estado quedan rexistrados. As dúas
+primeiro contacto e os cambios de estado quedan rexistrados. Ao enviar desde a
+ficha, a mensaxe confírmase e a persoa permanece na vivenda. As dúas
 partes poden consultar a conversa e as mensaxes sen ler desde «Mensaxería» no
 menú de conta. As conversas aparecen en tarxetas e ábrense nunha xanela que se
 pode pechar para volver á lista. A vista actualízase ao entrar ou co botón de actualizar, non en
@@ -116,7 +169,12 @@ tamén cando se cambia o idioma da aplicación.
 Ao abrir unha conversa móstranse as dez mensaxes máis recentes; ao desprazarse
 cara arriba cárganse máis. Un botón permite volver ao final da conversa. O contador
 do menú de conta indica cantas conversas teñen mensaxes sen ler.
-Só se marcan como lidas as mensaxes recibidas visibles na conversa.
+As mensaxes recibidas márcanse como lidas ao velas na conversa ou ao escoller
+«Marcar todos os avisos como lidos» na campá.
+Na vista «As miñas vivendas», o anunciante pode filtrar as súas publicacións
+cos mesmos criterios de busca que na lista pública. «Arquivadas» só inclúe
+vivendas arquivadas polo anunciante; as importacións rexeitadas permanecen na
+revisión da conta súper.
 
 Non se poden contactar importacións sen propietario identificado. Os avisos por
 correo e os recordatorios aínda non están implementados: cómpre configurar e
@@ -161,8 +219,8 @@ O frontend estará dispoñible en `http://localhost:3000`.
 
 ### Acceso e revisión de importacións
 
-En `/admin` accédese coa conta de Supabase dun administrador; esta sesión é
-independente da sesión da web principal. En `/candidates` revísanse as
+Iníciase sesión coa conta súper desde o acceso normal; as opcións de revisión,
+rexeitadas e subscricións aparecen no menú da conta. En `/candidates` revísanse as
 importacións pendentes. Só os usuarios co rol `admin` poden consultar ou aprobar
 estes borradores. Ao aprobar un, créase unha vivenda publicada coas imaxes
 almacenadas; `/homes` mostra exclusivamente vivendas publicadas. Revisa os
@@ -176,8 +234,9 @@ En bases PostgreSQL existentes executa `database/migrations/004_original_currenc
 os importes previos en iens consérvanse. SQLite actualízase ao iniciar a API.
 
 Na cabeceira pode escollerse a moeda de visualización; a preferencia gárdase no
-navegador. `/homes` e a ficha de cada vivenda mostran as conversións aproximadas
-xunto ao prezo orixinal usando os tipos de referencia diarios do BCE. A API
+navegador. `/homes` mostra as conversións aproximadas xunto ao prezo orixinal;
+na ficha, o prezo aparece na moeda seleccionada e o prezo de publicación
+figura por separado. As conversións usan os tipos de referencia diarios do BCE. A API
 consulta o BCE en cada petición e a web actualiza os tipos cada minuto; tanto a
 lista como a ficha amosan a data e hora da consulta; na ficha poden consultarse
 coa axuda situada xunto ao prezo. O BCE non fornece
@@ -197,7 +256,8 @@ escollida no mapa e a busca desprázase á lista. O mapa procede de
 adaptado da obra de [MapSVG](https://mapsvg.com/maps/japan), baixo
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 Os resultados páxinasanse de 10 en 10 por defecto, con opcións de 5 ou 20;
-ao volver da ficha consérvanse os filtros e a páxina. A última busca válida tamén
+ao volver da ficha á lista consérvanse os filtros e a páxina. O botón da ficha
+volve á páxina anterior, ou ao inicio se non hai historial. A última busca válida tamén
 se conserva na lapela ao volver a «Vivendas publicadas» desde outras páxinas;
 unha busca nova substitúea. O rango de prezo require
 escoller compra ou aluguer e queda expresado na
@@ -207,6 +267,11 @@ busca e amósase un aviso. A revisión permite comprobar e editar o número de
 dormitorios detectado expresamente; unha distribución como 5LDK non confirma
 por si soa que haxa cinco dormitorios. Nas bases PostgreSQL existentes executa
 `database/migrations/006_listing_bedrooms.sql`.
+Ao pechar a sesión elimínase a busca gardada nesa lapela.
+
+Nas navegacións, operacións de gardado e cargas de vivendas que se alongan,
+amósase unha capa de carga que bloquea a interacción ata remataren. As consultas
+periódicas en segundo plano non interrompen a navegación.
 Os candidatos móstranse dun en un: pódense pospoñer ao final ou enviar á
 arquivo, desde o que se poden restaurar sen publicalos. En bases existentes
 executa `database/migrations/002_candidate_defer.sql` antes de usar esta cola.

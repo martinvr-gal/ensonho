@@ -9,6 +9,11 @@ create table if not exists public.user_profiles (
     phone_number varchar(40),
     instagram_username varchar(30),
     state varchar(30) not null default 'active',
+    subscription_plan varchar(20) not null default 'free' check (subscription_plan in ('free', 'benzaiten', 'daikokuten')),
+    extra_agents integer not null default 0 check (extra_agents >= 0),
+    extra_mega_promotions integer not null default 0 check (extra_mega_promotions >= 0),
+    check ((subscription_plan != 'free' or (extra_agents = 0 and extra_mega_promotions = 0)) and
+           (subscription_plan != 'benzaiten' or extra_agents <= 5)),
     created_at timestamptz not null default now()
 );
 create unique index if not exists user_profiles_username_lower_idx on public.user_profiles (lower(username));
@@ -59,7 +64,12 @@ create table if not exists public.listings (
     sale_price_currency varchar(3),
     monthly_rent_amount numeric(18, 2),
     monthly_rent_currency varchar(3),
+    original_sale_price_amount numeric(18, 2),
+    original_sale_price_currency varchar(3),
+    original_monthly_rent_amount numeric(18, 2),
+    original_monthly_rent_currency varchar(3),
     published_at timestamptz,
+    sold_at timestamptz,
     construction_year smallint check (construction_year between 1800 and 2100),
     garage boolean not null default false,
     building_size_m2 numeric(10, 2) check (building_size_m2 is null or building_size_m2 > 0),
@@ -70,7 +80,8 @@ create table if not exists public.listings (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     foreign key (offer_type_id, mode) references public.offer_types(id, name),
-    check (status in ('draft', 'pending_review', 'published', 'archived')),
+    constraint listings_status_check check (status in ('draft', 'pending_review', 'published', 'archived', 'sold')),
+    constraint listings_sold_at_check check ((status = 'sold') = (sold_at is not null)),
     check (mode in ('sale', 'rent', 'both')),
     check (mode in ('sale', 'both') or sale_price_jpy is null),
     check (mode in ('rent', 'both') or monthly_rent_jpy is null),
@@ -79,6 +90,33 @@ create table if not exists public.listings (
     check (mode in ('sale', 'both') or sale_price_amount is null),
     check (mode in ('rent', 'both') or monthly_rent_amount is null)
 );
+
+create table if not exists public.favorite_listings (
+    user_id uuid not null references public.user_profiles(id) on delete cascade,
+    listing_id uuid not null references public.listings(id) on delete cascade,
+    created_at timestamptz not null default now(),
+    primary key (user_id, listing_id)
+);
+alter table public.favorite_listings enable row level security;
+create index if not exists favorite_listings_listing_id_idx on public.favorite_listings (listing_id);
+
+create table if not exists public.favorite_alerts (
+    id uuid primary key,
+    user_id uuid not null references public.user_profiles(id) on delete cascade,
+    listing_key uuid not null,
+    listing_title varchar(160) not null,
+    kind varchar(30) not null,
+    price_kind varchar(20),
+    previous_amount numeric(18, 2),
+    previous_currency varchar(3),
+    current_amount numeric(18, 2),
+    current_currency varchar(3),
+    created_at timestamptz not null,
+    read_at timestamptz,
+    deleted_at timestamptz
+);
+alter table public.favorite_alerts enable row level security;
+create index if not exists favorite_alerts_user_idx on public.favorite_alerts (user_id, created_at desc);
 
 create table if not exists public.rooms (
     id uuid primary key default gen_random_uuid(),

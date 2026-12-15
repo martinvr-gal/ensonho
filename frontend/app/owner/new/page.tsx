@@ -10,6 +10,8 @@ const emptyHome: HomeListing = {
   id: "", seller_name: null, status: "draft", title: "", description: "", mode: "sale", city: null, prefecture: null,
   location: null, images: [], sale_price_jpy: null, monthly_rent_jpy: null, sale_price_amount: null,
   sale_price_currency: null, monthly_rent_amount: null, monthly_rent_currency: null, construction_year: null,
+  original_sale_price_amount: null, original_sale_price_currency: null,
+  original_monthly_rent_amount: null, original_monthly_rent_currency: null,
   building_size_m2: null, bedrooms: null, land_size_m2: null, garage: false, availability_months: null,
   storage_size_m2: null, published_at: null,
 };

@@ -5,7 +5,8 @@ import { useRouter } from "next/navigation";
 import { api } from "../../api";
 import { clearGoogleSignIn, finishGoogleSignIn } from "../../google-auth";
 import { Header, useLocale } from "../../locale";
-import { useSession } from "../../session";
+import { useSession, type User } from "../../session";
+import { useBlockingLoading } from "../../loading-overlay";
 
 export default function AuthCallback() {
   const { locale, content, changeLocale } = useLocale();
@@ -13,6 +14,7 @@ export default function AuthCallback() {
   const router = useRouter();
   const started = useRef(false);
   const [error, setError] = useState(false);
+  useBlockingLoading(!error);
 
   useEffect(() => {
     if (started.current) return;
@@ -25,11 +27,15 @@ export default function AuthCallback() {
     async function complete(authCode: string) {
       try {
         const { token, next } = await finishGoogleSignIn(authCode);
-        const user = await api<{ name: string | null; email: string | null; can_manage_homes?: boolean }>("/api/v1/auth/me", {
+        const user = await api<User>("/api/v1/auth/me", {
           headers: { Authorization: `Bearer ${token}` },
         });
         signIn(token, user);
-        router.replace(next);
+        if (new URL(next, window.location.origin).pathname === window.location.pathname) {
+          window.location.replace(next);
+        } else {
+          router.replace(next);
+        }
       } catch { setError(true); }
     }
     void complete(code);

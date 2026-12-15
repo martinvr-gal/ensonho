@@ -5,10 +5,12 @@ from uuid import uuid4
 
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .models import (
-    ConversationRecord, ConversationStatusRecord, DisabledDefaultTemplateRecord, ListingImportRecord, ListingRecord,
-    MessageRecord, MessageTemplateRecord, UserRecord,
+    ConversationRecord, ConversationStatusRecord, DisabledDefaultTemplateRecord, FavoriteAlertRecord, FavoriteRecord, ListingImportRecord, ListingRecord,
+    MessageRecord, MessageTemplateRecord, RoleRecord, UserRecord, UserRoleRecord,
 )
 
 
@@ -17,6 +19,10 @@ class ConversationUnavailable(Exception):
 
 
 class MessageCursorUnavailable(Exception):
+    pass
+
+
+class SubscriptionRequired(Exception):
     pass
 
 
@@ -65,6 +71,7 @@ class MessagingService:
             if conversation and conversation.seller_id != seller_id:
                 raise ConversationUnavailable()
             now = datetime.now(UTC)
+            created = False
             if conversation is None:
                 conversation = ConversationRecord(
                     id=str(uuid4()), listing_id=listing_id, listing_key=listing_id,
@@ -74,6 +81,7 @@ class MessagingService:
                 session.add(conversation)
                 try:
                     session.flush()
+                    created = True
                 except IntegrityError:
                     session.rollback()
                     conversation = session.scalar(select(ConversationRecord).where(
@@ -83,6 +91,12 @@ class MessagingService:
                     ))
                     if conversation is None:
                         raise
+            if created and session.scalar(select(UserRoleRecord.user_id).join(
+                RoleRecord, RoleRecord.id == UserRoleRecord.role_id
+            ).where(UserRoleRecord.user_id == buyer_id, RoleRecord.name == "client")):
+                insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+                session.execute(insert(FavoriteRecord).values(user_id=buyer_id, listing_id=listing_id,
+                    created_at=now).on_conflict_do_nothing(index_elements=["user_id", "listing_id"]))
             session.add(MessageRecord(
                 id=str(uuid4()), conversation_id=conversation.id, sender_id=buyer_id,
                 body=body, created_at=now,
@@ -196,6 +210,26 @@ class MessagingService:
             session.commit()
             return True
 
+    def mark_all_notifications_read(self, user_id: str) -> None:
+        with self._session_factory() as session:
+            now = datetime.now(UTC)
+            conversations = select(ConversationRecord.id).where(
+                or_(ConversationRecord.buyer_id == user_id, ConversationRecord.seller_id == user_id)
+            )
+            session.execute(update(MessageRecord).where(
+                MessageRecord.conversation_id.in_(conversations),
+                MessageRecord.sender_id != user_id,
+                MessageRecord.read_at.is_(None),
+                MessageRecord.created_at <= now,
+            ).values(read_at=now))
+            session.execute(update(FavoriteAlertRecord).where(
+                FavoriteAlertRecord.user_id == user_id,
+                FavoriteAlertRecord.kind != "pending_price",
+                FavoriteAlertRecord.read_at.is_(None),
+                FavoriteAlertRecord.created_at <= now,
+            ).values(read_at=now))
+            session.commit()
+
     def change_status(self, conversation_id: str, user_id: str, status: str) -> bool:
         with self._session_factory() as session:
             conversation = session.scalar(select(ConversationRecord).where(
@@ -218,12 +252,17 @@ class MessagingService:
     def seller_templates(self, user_id: str, action: str,
                          template_id: str | None = None, title: str = "", body: str = ""):
         with self._session_factory() as session:
+            allowed = self._custom_templates_allowed(session, user_id, lock=action != "list")
             if action == "list":
+                if not allowed:
+                    return []
                 templates = session.scalars(select(MessageTemplateRecord).where(
                     MessageTemplateRecord.owner_id == user_id,
                 ).order_by(MessageTemplateRecord.created_at, MessageTemplateRecord.id)).all()
                 return [{"id": item.id, "title": item.title, "body": item.body, "default_key": item.default_key, "enabled": item.enabled}
                         for item in templates]
+            if not allowed:
+                raise SubscriptionRequired()
             if action == "create":
                 template = MessageTemplateRecord(id=str(uuid4()), owner_id=user_id, title=title,
                                                  body=body, created_at=datetime.now(UTC))
@@ -244,6 +283,8 @@ class MessagingService:
 
     def save_default_template(self, user_id: str, key: str, title: str, body: str) -> dict:
         with self._session_factory() as session:
+            if not self._custom_templates_allowed(session, user_id, lock=True):
+                raise SubscriptionRequired()
             if session.bind.dialect.name == "postgresql":
                 from sqlalchemy.dialects.postgresql import insert
             else:
@@ -264,6 +305,8 @@ class MessagingService:
 
     def set_personal_template_enabled(self, user_id: str, template_id: str, enabled: bool) -> dict | None:
         with self._session_factory() as session:
+            if not self._custom_templates_allowed(session, user_id, lock=True):
+                raise SubscriptionRequired()
             template = session.scalar(select(MessageTemplateRecord).where(
                 MessageTemplateRecord.id == template_id,
                 MessageTemplateRecord.owner_id == user_id,
@@ -275,6 +318,23 @@ class MessagingService:
             session.commit()
             return {"id": template.id, "title": template.title, "body": template.body,
                     "default_key": template.default_key, "enabled": template.enabled}
+
+    @staticmethod
+    def _custom_templates_allowed(session, user_id: str, lock: bool = False) -> bool:
+        query = select(UserRecord).where(UserRecord.id == user_id)
+        if lock:
+            query = query.with_for_update()
+        user = session.scalar(query)
+        if user is None:
+            return False
+        is_owner = session.scalar(select(UserRoleRecord.user_id).join(
+            RoleRecord, RoleRecord.id == UserRoleRecord.role_id
+        ).where(UserRoleRecord.user_id == user_id, RoleRecord.name == "owner")) is not None
+        return not is_owner or user.subscription_plan in ("benzaiten", "daikokuten")
+
+    def can_customize_templates(self, user_id: str) -> bool:
+        with self._session_factory() as session:
+            return self._custom_templates_allowed(session, user_id)
 
     def disabled_default_templates(self, user_id: str) -> list[str]:
         with self._session_factory() as session:

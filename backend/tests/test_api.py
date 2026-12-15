@@ -1,6 +1,7 @@
 import os
 import json
 from io import BytesIO
+from decimal import Decimal
 
 from fastapi.testclient import TestClient
 import jwt
@@ -18,6 +19,7 @@ os.environ["DATABASE_URL"] = "sqlite:///./data/test.db"
 os.environ["SUPABASE_DB_PASSWORD"] = ""
 
 from app.config import Settings, get_settings
+from app.exchange_rates import is_price_drop_for_alert
 from app import auth
 from app.main import app
 from app import main
@@ -72,7 +74,7 @@ class FakeMediaStorage:
     def create_signed_url(self, object_path: str) -> str:
         return f"https://storage.example/{object_path}"
 
-    def create_signed_urls(self, object_paths: list[str]) -> list[str]:
+    def create_signed_urls(self, object_paths: list[str], expires_in: int = 3600) -> list[str]:
         return [self.create_signed_url(path) for path in object_paths]
 
 
@@ -448,6 +450,8 @@ def test_current_user_accepts_a_valid_supabase_style_token(monkeypatch) -> None:
         "name": None,
         "can_manage_homes": False,
         "can_manage_templates": False,
+        "can_favorite": False,
+        "can_admin": False,
     }
 
 
@@ -943,6 +947,311 @@ def test_owner_management_is_scoped_and_archives_are_shared_with_admin(monkeypat
         assert session.scalars(select(ListingMediaRecord).where(ListingMediaRecord.listing_id == home.id)).all() == []
 
 
+def test_favorites_are_private_client_only_and_handle_archiving(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'favorites.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    owner, buyer, other, disabled = [str(uuid4()) for _ in range(4)]
+    with listings._session_factory() as session:
+        for user_id in (owner, buyer, other, disabled):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="inactive" if user_id == disabled else "active",
+                                   created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord.id).where(RoleRecord.name == "client"))
+        for user_id in (buyer, other, disabled):
+            session.add(UserRoleRecord(user_id=user_id, role_id=role))
+        session.commit()
+    home = listings.create(ListingCreate(title="Test home", mode="sale"), owner, published=True)
+    draft = listings.create(ListingCreate(title="Draft home", mode="sale"), owner)
+    headers = lambda uid: {"Authorization": f"Bearer {access_token(user_id=uid)}"}
+    url = f"/api/v1/favorites/{home.id}"
+    assert client.get("/api/v1/favorites").status_code == 401
+    assert client.get("/api/v1/favorites", headers=headers(owner)).status_code == 403
+    assert client.put(url, headers=headers(disabled)).status_code == 403
+    assert client.put(f"/api/v1/favorites/{draft.id}", headers=headers(buyer)).status_code == 404
+    assert client.put(url, headers=headers(buyer)).status_code == 200
+    assert client.put(url, headers=headers(buyer)).status_code == 200
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == [home.id]
+    assert client.get("/api/v1/favorites", headers=headers(other)).json() == []
+    assert client.delete(url, headers=headers(other)).status_code == 200
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == [home.id]
+    assert listings.change_status(home.id, "published", "archived", owner)
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == []
+    assert client.put(url, headers=headers(buyer)).status_code == 404
+    assert listings.change_status(home.id, "archived", "published", owner)
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == [home.id]
+    assert client.delete(url, headers=headers(buyer)).status_code == 200
+    assert client.delete(url, headers=headers(buyer)).status_code == 200
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == []
+    assert client.get("/api/v1/auth/me", headers=headers(buyer)).json()["can_favorite"] is True
+    assert client.get("/api/v1/auth/me", headers=headers(owner)).json()["can_favorite"] is False
+    assert client.put(url, headers=headers(buyer)).status_code == 200
+    assert listings.change_status(home.id, "published", "archived", owner)
+    assert listings.delete_owned(home.id, owner)
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == []
+
+
+@pytest.mark.parametrize(("current", "currency", "rates", "expected"), [
+    ("99.99", "EUR", None, True),
+    ("100", "EUR", None, False),
+    ("110", "EUR", None, False),
+    ("190", "USD", {"EUR": 1.0, "USD": 2.0}, False),
+    ("189.99", "USD", {"EUR": 1.0, "USD": 2.0}, True),
+    ("200", "USD", {"EUR": 1.0, "USD": 2.0}, False),
+    ("189", "USD", None, None),
+    ("189", "USD", {"EUR": 1.0}, None),
+])
+def test_price_alert_threshold(current, currency, rates, expected):
+    assert is_price_drop_for_alert(Decimal("100"), "EUR", Decimal(current), currency, rates) is expected
+
+
+def test_favorite_alerts_sold_visibility_and_deleted_unread(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'alerts.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    owner, buyer, other, admin = [str(uuid4()) for _ in range(4)]
+    with listings._session_factory() as session:
+        for user_id in (owner, buyer, other, admin):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        for uid, role_name in ((owner, "owner"), (buyer, "client"), (other, "client"), (admin, "admin")):
+            role = session.scalar(select(RoleRecord.id).where(RoleRecord.name == role_name))
+            session.add(UserRoleRecord(user_id=uid, role_id=role))
+        session.commit()
+    initial = {"title": "House", "mode": "sale", "sale_price_amount": "100", "sale_price_currency": "EUR"}
+    home = listings.create(ListingCreate(**initial), owner, published=True)
+    rental = listings.create(ListingCreate(title="Rental", mode="rent"), owner, published=True)
+    assert not listings.change_status(rental.id, "published", "sold", owner)
+    headers = lambda uid: {"Authorization": f"Bearer {access_token(user_id=uid)}"}
+    assert client.put(f"/api/v1/favorites/{home.id}", headers=headers(buyer)).status_code == 200
+    edit = lambda **changes: listings.edit_owned(home.id, owner, ListingCreate(**{**initial, **changes}))
+    assert edit(sale_price_amount="90")
+    assert edit(sale_price_amount="89")
+    alerts = client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()
+    assert alerts["unread"] == 2
+    assert alerts["unread_listing_ids"] == [home.id]
+    assert {(item["previous_amount"], item["current_amount"]) for item in alerts["items"]} == {("100.00", "90.00"), ("90.00", "89.00")}
+    alert_id = alerts["items"][0]["id"]
+    assert client.delete(f"/api/v1/favorite-alerts/{alert_id}", headers=headers(other)).status_code == 404
+    assert client.delete(f"/api/v1/favorite-alerts/{alert_id}", headers=headers(buyer)).status_code == 200
+    assert client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()["unread"] == 2
+    other_alert = alerts["items"][1]["id"]
+    assert client.post(f"/api/v1/favorite-alerts/{other_alert}/read", headers=headers(other)).status_code == 404
+    assert client.post(f"/api/v1/favorite-alerts/{other_alert}/read", headers=headers(buyer)).status_code == 200
+    assert client.post(f"/api/v1/favorite-alerts/{other_alert}/read", headers=headers(buyer)).status_code == 200
+    assert client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()["unread"] == 1
+    assert client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()["unread_listing_ids"] == [home.id]
+    assert client.post("/api/v1/favorite-alerts/read-all", headers=headers(buyer)).status_code == 200
+    assert client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()["unread"] == 0
+    assert client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()["unread_listing_ids"] == []
+    assert client.post(f"/api/v1/owner/listings/{home.id}/sold", headers=headers(owner)).status_code == 200
+    assert client.get(f"/api/v1/listings/{home.id}").json()["status"] == "sold"
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == [home.id]
+    with listings._session_factory() as session:
+        session.get(ListingRecord, home.id).sold_at = datetime.now(UTC) - timedelta(days=8)
+        session.commit()
+    assert client.get(f"/api/v1/listings/{home.id}").status_code == 404
+    assert client.get(f"/api/v1/listings/{home.id}", headers=headers(other)).status_code == 404
+    assert client.get(f"/api/v1/listings/{home.id}", headers=headers(owner)).status_code == 200
+    assert client.get(f"/api/v1/listings/{home.id}", headers=headers(admin)).status_code == 200
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == []
+    assert client.delete(f"/api/v1/owner/listings/{home.id}", headers=headers(owner)).status_code == 200
+    assert any(item["kind"] == "sold" and item["listing_title"] == "House"
+               for item in client.get("/api/v1/favorite-alerts", headers=headers(buyer)).json()["items"])
+
+
+def test_mark_all_notifications_read_is_scoped_to_recipient(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'read-all.db'}")
+    messaging = MessagingService(listings._session_factory)
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "messaging_service", messaging)
+    owner, buyer, other = (str(uuid4()) for _ in range(3))
+    with listings._session_factory() as session:
+        for uid in (owner, buyer, other):
+            session.add(UserRecord(id=uid, name="Test", email=f"{uid}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord.id).where(RoleRecord.name == "client"))
+        session.add_all([UserRoleRecord(user_id=buyer, role_id=role), UserRoleRecord(user_id=other, role_id=role)])
+        session.commit()
+    initial = {"title": "House", "mode": "sale", "sale_price_amount": "100", "sale_price_currency": "EUR"}
+    home = listings.create(ListingCreate(**initial), owner, published=True)
+    headers = lambda uid: {"Authorization": f"Bearer {access_token(user_id=uid)}"}
+    buyer_chat = messaging.start(home.id, buyer, "Buyer message")
+    other_chat = messaging.start(home.id, other, "Other message")
+    assert messaging.send(buyer_chat, owner, "Reply to buyer")
+    assert messaging.send(other_chat, owner, "Reply to other")
+    assert listings.edit_owned(home.id, owner, ListingCreate(**{**initial, "sale_price_amount": "90"}))
+    buyer_alert = listings.favorite_alerts(buyer)["items"][0]
+    assert listings.update_favorite_alert(buyer, buyer_alert["id"], "delete")
+    assert client.post("/api/v1/notifications/read-all").status_code == 401
+    assert client.post("/api/v1/notifications/read-all", headers=headers(buyer)).status_code == 200
+    assert listings.favorite_alerts(buyer)["unread"] == 0
+    assert listings.favorite_alerts(buyer)["unread_listing_ids"] == []
+    assert listings.favorite_alerts(other)["unread"] == 1
+    assert messaging.list(buyer)[0]["unread"] == 0
+    assert messaging.list(other)[0]["unread"] == 1
+    assert sum(conversation["unread"] for conversation in messaging.list(owner)) == 2
+    assert client.post("/api/v1/notifications/read-all", headers=headers(owner)).status_code == 200
+    assert all(conversation["unread"] == 0 for conversation in messaging.list(owner))
+    assert messaging.list(other)[0]["unread"] == 1
+
+
+def test_read_listing_alerts_clears_only_that_favorite_and_keeps_other_users(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'read-listing-alerts.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    owner, buyer, other = (str(uuid4()) for _ in range(3))
+    with listings._session_factory() as session:
+        for uid in (owner, buyer, other):
+            session.add(UserRecord(id=uid, name="Test", email=f"{uid}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord.id).where(RoleRecord.name == "client"))
+        session.add_all(UserRoleRecord(user_id=uid, role_id=role) for uid in (buyer, other))
+        session.commit()
+    initial = {"title": "House", "mode": "sale", "sale_price_amount": "100", "sale_price_currency": "EUR"}
+    first = listings.create(ListingCreate(**initial), owner, published=True)
+    second = listings.create(ListingCreate(**{**initial, "title": "Another"}), owner, published=True)
+    for uid in (buyer, other):
+        assert listings.add_favorite(uid, first.id)
+    assert listings.add_favorite(buyer, second.id)
+    for home in (first, second):
+        assert listings.edit_owned(home.id, owner, ListingCreate(**{**initial, "sale_price_amount": "90"}))
+    assert listings.edit_owned(first.id, owner, ListingCreate(**{**initial, "sale_price_amount": "80"}))
+    headers = lambda uid: {"Authorization": f"Bearer {access_token(user_id=uid)}"}
+    before = listings.favorite_alerts(buyer)
+    assert {item["listing_id"] for item in before["unread_reasons"]} == {first.id, second.id}
+    first_alerts = [item for item in before["items"] if item["listing_id"] == first.id]
+    assert listings.update_favorite_alert(buyer, first_alerts[0]["id"], "delete")
+    assert listings.update_favorite_alert(buyer, first_alerts[1]["id"], "read")
+    assert {item["listing_id"] for item in listings.favorite_alerts(buyer)["unread_reasons"]} == {first.id, second.id}
+    url = f"/api/v1/favorites/{first.id}/alerts/read"
+    assert client.post(url).status_code == 401
+    assert client.post(url, headers=headers(buyer)).status_code == 200
+    assert client.post(url, headers=headers(buyer)).status_code == 200
+    after = listings.favorite_alerts(buyer)
+    assert after["unread_listing_ids"] == [second.id]
+    assert len(after["items"]) == 1 and after["items"][0]["listing_id"] == second.id
+    assert listings.favorite_alerts(other)["unread_listing_ids"] == [first.id]
+    assert listings.favorite_alerts(other)["unread"] == 2
+    assert client.post(f"/api/v1/favorites/{second.id}/alerts/read", headers=headers(other)).status_code == 404
+
+
+def test_sold_public_images_expire_before_visibility_deadline(tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'sold-images.db'}")
+    owner = str(uuid4())
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=owner, name="Test", email="owner@example.test", surname="",
+                               state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="House", mode="sale"), owner, published=True,
+                           images=[f"{owner}/owner/photo"])
+    assert listings.change_status(home.id, "published", "sold", owner)
+    with listings._session_factory() as session:
+        session.get(ListingRecord, home.id).sold_at = datetime.now(UTC) - timedelta(days=7) + timedelta(seconds=90)
+        session.commit()
+    class Storage(FakeMediaStorage):
+        def create_signed_urls(self, object_paths, expires_in=3600):
+            self.expires_in = expires_in
+            return super().create_signed_urls(object_paths, expires_in)
+    storage = Storage()
+    assert listings.list(storage, listing_id=home.id)[0].images
+    assert 0 < storage.expires_in <= 90
+    with listings._session_factory() as session:
+        session.get(ListingRecord, home.id).sold_at = datetime.now(UTC) - timedelta(days=8)
+        session.commit()
+    assert listings.list(storage, listing_id=home.id) == []
+    assert listings.list(storage, listing_id=home.id, viewer_id=owner)[0].images
+    assert storage.expires_in == 3600
+
+
+def test_archived_and_deleted_favorite_alerts_keep_snapshot(tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'unavailable-alerts.db'}")
+    owner, buyer = str(uuid4()), str(uuid4())
+    with listings._session_factory() as session:
+        for uid in (owner, buyer):
+            session.add(UserRecord(id=uid, name="Test", email=f"{uid}@example.test", surname="",
+                                   state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="Old name", mode="sale"), owner, published=True)
+    assert listings.add_favorite(buyer, home.id)
+    assert listings.change_status(home.id, "published", "archived", owner)
+    assert listings.delete_owned(home.id, owner)
+    alerts = listings.favorite_alerts(buyer)
+    assert alerts["unread"] == 1
+    assert alerts["items"][0]["kind"] == "unavailable"
+    assert alerts["items"][0]["listing_title"] == "Old name"
+    assert alerts["items"][0]["listing_id"] == home.id
+
+
+def test_currency_alert_is_retried_without_losing_original_recipients(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'pending-alerts.db'}")
+    owner, buyer = str(uuid4()), str(uuid4())
+    with listings._session_factory() as session:
+        for uid in (owner, buyer):
+            session.add(UserRecord(id=uid, name="Test", email=f"{uid}@example.test", surname="",
+                                   state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="House", mode="sale", sale_price_amount="100",
+                                        sale_price_currency="EUR"), owner, published=True)
+    assert listings.add_favorite(buyer, home.id)
+    assert listings.edit_owned(home.id, owner, ListingCreate(title="House", mode="sale",
+                               sale_price_amount="189", sale_price_currency="USD"))
+    listings.remove_favorite(buyer, home.id)
+    def unavailable():
+        raise httpx.ConnectError("offline")
+    monkeypatch.setattr("app.service.get_exchange_rates", unavailable)
+    assert listings.favorite_alerts(buyer) == {"items": [], "unread": 0, "unread_listing_ids": [], "unread_reasons": [], "pending_error": True}
+    monkeypatch.setattr("app.service.get_exchange_rates", lambda: {"rates": {"EUR": 1, "USD": 2}})
+    result = listings.favorite_alerts(buyer)
+    assert result["unread"] == 1
+    assert result["items"][0]["kind"] == "price_drop"
+    assert listings.favorite_alerts(buyer)["unread"] == 1
+
+
+def test_original_prices_survive_edits_and_republishing(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'original-prices.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    owner = str(uuid4())
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=owner, name="Test", email="owner@example.test", surname="",
+                               state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    initial = {"title": "Test home", "mode": "both", "sale_price_amount": "100",
+               "sale_price_currency": "EUR", "monthly_rent_amount": "500", "monthly_rent_currency": "USD"}
+    home = listings.create(ListingCreate(**initial), owner, published=True)
+    assert home.original_sale_price_amount == 100
+    assert home.original_monthly_rent_amount == 500
+    edited = {**initial, "sale_price_amount": "80", "sale_price_currency": "USD",
+              "monthly_rent_amount": "450"}
+    assert listings.edit_owned(home.id, owner, ListingCreate(**edited))
+    for data in (client.get("/api/v1/listings").json()[0], client.get(f"/api/v1/listings/{home.id}").json()):
+        assert data["original_sale_price_amount"] == "100.00"
+        assert data["original_sale_price_currency"] == "EUR"
+        assert data["original_monthly_rent_amount"] == "500.00"
+        assert data["original_monthly_rent_currency"] == "USD"
+    assert listings.change_status(home.id, "published", "archived", owner)
+    assert listings.change_status(home.id, "archived", "published", owner)
+    assert listings.list(listing_id=home.id)[0].original_sale_price_currency == "EUR"
+    assert listings.edit_owned(home.id, owner, ListingCreate(**initial))
+    assert listings.list(listing_id=home.id)[0].original_sale_price_amount == home.original_sale_price_amount
+
+
+def test_first_price_added_after_publication_becomes_baseline(tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'later-price.db'}")
+    owner = str(uuid4())
+    with listings._session_factory() as session:
+        session.add(UserRecord(id=owner, name="Test", email="owner@example.test", surname="",
+                               state="active", created_at=datetime.now(UTC)))
+        session.commit()
+    home = listings.create(ListingCreate(title="Test home", mode="sale"), owner, published=True)
+    assert home.original_sale_price_amount is None
+    for amount in ("100", "80"):
+        assert listings.edit_owned(home.id, owner, ListingCreate(title="Test home", mode="sale",
+                                   sale_price_amount=amount, sale_price_currency="EUR"))
+    assert str(listings.list(listing_id=home.id)[0].original_sale_price_amount) == "100.00"
+
+
 def test_seller_names_use_profile_and_do_not_misidentify_importer(monkeypatch, tmp_path):
     listings = ListingService(f"sqlite:///{tmp_path / 'sellers.db'}")
     monkeypatch.setattr(main, "listing_service", listings)
@@ -968,6 +1277,33 @@ def test_seller_names_use_profile_and_do_not_misidentify_importer(monkeypatch, t
     assert public[imported.id]["seller_name"] is None
     assert "email" not in public[direct.id]
     assert "surname" not in public[direct.id]
+
+
+def test_new_conversation_favorites_listing_only_for_clients(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'conversation-favorites.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    owner, buyer, other = (str(uuid4()) for _ in range(3))
+    with listings._session_factory() as session:
+        for user_id in (owner, buyer, other):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        role = session.scalar(select(RoleRecord.id).where(RoleRecord.name == "client"))
+        session.add(UserRoleRecord(user_id=buyer, role_id=role))
+        session.commit()
+    home = listings.create(ListingCreate(title="Test home", mode="sale"), owner, published=True)
+    headers = lambda user: {"Authorization": f"Bearer {access_token(user_id=user)}"}
+    payload = {"listing_id": home.id, "body": "Hello"}
+    assert client.post("/api/v1/conversations", json=payload, headers=headers(owner)).status_code == 409
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == []
+    assert client.post("/api/v1/conversations", json=payload, headers=headers(buyer)).status_code == 201
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == [home.id]
+    assert client.delete(f"/api/v1/favorites/{home.id}", headers=headers(buyer)).status_code == 200
+    assert client.post("/api/v1/conversations", json=payload, headers=headers(buyer)).status_code == 201
+    assert client.get("/api/v1/favorites", headers=headers(buyer)).json() == []
+    assert client.post("/api/v1/conversations", json=payload, headers=headers(other)).status_code == 201
+    assert listings.favorite_ids(other) == []
 
 
 def test_messaging_participants_unread_status_and_deleted_listing(monkeypatch, tmp_path):
@@ -1174,6 +1510,79 @@ def test_seller_message_templates_are_private_and_reusable(monkeypatch, tmp_path
         session.add(UserRoleRecord(user_id=owner_without_conversations, role_id=role_id))
         session.commit()
     assert client.get(path, headers=headers(owner_without_conversations)).json() == []
+
+
+def test_subscription_administration_and_template_entitlements(monkeypatch, tmp_path):
+    listings = ListingService(f"sqlite:///{tmp_path / 'subscriptions.db'}")
+    monkeypatch.setattr(main, "listing_service", listings)
+    monkeypatch.setattr(main, "messaging_service", MessagingService(listings._session_factory))
+    owner, admin, client_id = (str(uuid4()) for _ in range(3))
+    with listings._session_factory() as session:
+        for user_id in (owner, admin, client_id):
+            session.add(UserRecord(id=user_id, name="Test", email=f"{user_id}@example.test",
+                                   surname="", state="active", created_at=datetime.now(UTC)))
+        session.flush()
+        for user_id, role in ((owner, "owner"), (admin, "admin"), (client_id, "client")):
+            role_id = session.scalar(select(RoleRecord.id).where(RoleRecord.name == role))
+            session.add(UserRoleRecord(user_id=user_id, role_id=role_id))
+        session.commit()
+    headers = lambda user: {"Authorization": f"Bearer {access_token(user_id=user)}"}
+    base = "/api/v1/admin/advertiser-subscriptions"
+    templates = "/api/v1/message-templates"
+    payload = {"title": "Custom", "body": "Hello"}
+
+    assert client.get(base, headers=headers(owner)).status_code == 403
+    assert client.get("/api/v1/auth/me", headers=headers(admin)).json()["can_admin"] is True
+    assert client.get("/api/v1/auth/me", headers=headers(owner)).json()["can_admin"] is False
+    assert client.get(base, headers=headers(admin)).json()[0]["plan"] == "free"
+    assert client.get("/api/v1/owner/subscription", headers=headers(client_id)).status_code == 403
+    assert client.get("/api/v1/owner/subscription", headers=headers(owner)).json()["agent_limit"] == 0
+    assert client.post(templates, json=payload, headers=headers(owner)).status_code == 403
+    assert client.put(f"{templates}/defaults/contact", json=payload, headers=headers(owner)).status_code == 403
+    assert client.get(f"{templates}/capabilities", headers=headers(owner)).json() == {"can_customize": False}
+    assert client.put(f"{templates}/defaults/contact/visibility", json={"enabled": False}, headers=headers(owner)).status_code == 200
+    assert client.put(f"{base}/{client_id}", json={"plan": "benzaiten"}, headers=headers(admin)).status_code == 404
+    assert client.put(f"{base}/{owner}", json={"plan": "invalid"}, headers=headers(admin)).status_code == 422
+    assert client.put(f"{base}/{owner}", json={"plan": "free", "extra_agents": 1}, headers=headers(admin)).status_code == 422
+    assert client.put(f"{base}/{owner}", json={"plan": "benzaiten", "extra_agents": 6}, headers=headers(admin)).status_code == 422
+    assert client.put(f"{base}/{owner}", json={"plan": "benzaiten", "extra_agents": 5, "extra_mega_promotions": 2}, headers=headers(admin)).status_code == 200
+    advertiser = client.get(base, headers=headers(admin)).json()[0]
+    assert advertiser["extra_agents"] == 5 and advertiser["extra_mega_promotions"] == 2
+    summary = client.get("/api/v1/owner/subscription", headers=headers(owner)).json()
+    assert (summary["agent_limit"], summary["promotion_limit"], summary["mega_promotion_limit"]) == (8, 3, 2)
+    created = client.post(templates, json=payload, headers=headers(owner))
+    assert created.status_code == 201
+    assert client.put(f"{base}/{owner}", json={"plan": "free"}, headers=headers(admin)).status_code == 200
+    assert client.get(templates, headers=headers(owner)).json() == []
+    assert client.put(f"{templates}/{created.json()['id']}", json=payload, headers=headers(owner)).status_code == 403
+    assert client.put(f"{base}/{owner}", json={"plan": "daikokuten"}, headers=headers(admin)).status_code == 200
+    summary = client.get("/api/v1/owner/subscription", headers=headers(owner)).json()
+    assert (summary["agent_limit"], summary["promotion_limit"], summary["mega_promotion_limit"]) == (10, 10, 1)
+    assert client.get(templates, headers=headers(owner)).json() == [created.json()]
+
+
+def test_legacy_sqlite_subscription_migration_clears_only_advertiser_templates_once(tmp_path):
+    from sqlalchemy import create_engine, text
+    from app.database import migrate_sqlite_compatibility
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-subscriptions.db'}")
+    with engine.begin() as connection:
+        connection.execute(text("create table user_profiles (id text primary key, username text, instagram_username text)"))
+        connection.execute(text("create table roles (id integer primary key, name text)"))
+        connection.execute(text("create table user_roles (user_id text, role_id integer)"))
+        connection.execute(text("create table message_templates (owner_id text, default_key text, enabled boolean not null default true)"))
+        connection.execute(text("insert into user_profiles (id) values ('owner'), ('other')"))
+        connection.execute(text("insert into roles values (1, 'owner')"))
+        connection.execute(text("insert into user_roles values ('owner', 1)"))
+        connection.execute(text("insert into message_templates (owner_id) values ('owner'), ('other')"))
+    migrate_sqlite_compatibility(engine)
+    with engine.begin() as connection:
+        assert connection.execute(text("select owner_id from message_templates")).scalars().all() == ["other"]
+        assert connection.execute(text("select subscription_plan, extra_agents, extra_mega_promotions from user_profiles where id = 'owner'")).one() == ("free", 0, 0)
+        connection.execute(text("insert into message_templates (owner_id) values ('owner')"))
+    migrate_sqlite_compatibility(engine)
+    with engine.connect() as connection:
+        assert connection.execute(text("select count(*) from message_templates")).scalar_one() == 2
 
 
 def test_legacy_sqlite_templates_are_enabled(tmp_path):

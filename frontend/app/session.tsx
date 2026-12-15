@@ -2,9 +2,10 @@
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { api, ApiError } from "./api";
+import { beginLoading } from "./loading-state";
 
-type Session = { token: string; name: string; canManageHomes: boolean; canManageTemplates: boolean };
-type User = { name: string | null; email: string | null; can_manage_homes?: boolean; can_manage_templates?: boolean };
+type Session = { token: string; name: string; canManageHomes: boolean; canManageTemplates: boolean; canFavorite: boolean; canAdmin: boolean };
+export type User = { name: string | null; email: string | null; can_manage_homes?: boolean; can_manage_templates?: boolean; can_favorite?: boolean; can_admin?: boolean };
 type SessionContextValue = {
   session: Session | null;
   ready: boolean;
@@ -13,8 +14,6 @@ type SessionContextValue = {
 };
 
 const SessionContext = createContext<SessionContextValue | null>(null);
-const AdminSessionContext = createContext<SessionContextValue | null>(null);
-
 function useStoredSession(storageKey: string, profilePath: string, shareAcrossTabs = false): SessionContextValue {
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
@@ -58,10 +57,12 @@ function useStoredSession(storageKey: string, profilePath: string, shareAcrossTa
 
     async function restore() {
       try {
-        const stored = sessionStorage.getItem(storageKey) || await requestSession();
+        const stored = sessionStorage.getItem(storageKey) || sessionStorage.getItem("ensonho-admin-session") ||
+          (shareAcrossTabs && sessionStorage.getItem(`${storageKey}-signed-out`) ? null : await requestSession());
         if (!active) return;
         const saved = JSON.parse(stored || "null") as Session | null;
         if (saved && typeof saved.token === "string" && typeof saved.name === "string") {
+          saved.canAdmin = false;
           try {
             const user = await api<User>(profilePath, {
               headers: { Authorization: `Bearer ${saved.token}` },
@@ -69,14 +70,22 @@ function useStoredSession(storageKey: string, profilePath: string, shareAcrossTa
             saved.name = user.name || user.email || saved.name;
             saved.canManageHomes = user.can_manage_homes === true;
             saved.canManageTemplates = user.can_manage_templates === true;
+            saved.canFavorite = user.can_favorite === true;
+            saved.canAdmin = user.can_admin === true;
           } catch (error) {
             if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
               sessionStorage.removeItem(storageKey);
+              sessionStorage.removeItem("ensonho-admin-session");
+              if (shareAcrossTabs) {
+                sessionStorage.removeItem("ensonho-homes-search");
+                sessionStorage.setItem(`${storageKey}-signed-out`, "1");
+              }
               return;
             }
           }
           if (active) {
             sessionStorage.setItem(storageKey, JSON.stringify(saved));
+            sessionStorage.removeItem("ensonho-admin-session");
             setSession(saved);
           }
         }
@@ -103,13 +112,22 @@ function useStoredSession(storageKey: string, profilePath: string, shareAcrossTa
     const next = {
       token, name: user.name || user.email || "", canManageHomes: user.can_manage_homes === true,
       canManageTemplates: user.can_manage_templates === true,
+      canFavorite: user.can_favorite === true,
+      canAdmin: user.can_admin === true,
     };
     sessionStorage.setItem(storageKey, JSON.stringify(next));
+    sessionStorage.removeItem("ensonho-admin-session");
+    sessionStorage.removeItem(`${storageKey}-signed-out`);
     setSession(next);
   }
 
   function signOut() {
     sessionStorage.removeItem(storageKey);
+    sessionStorage.removeItem("ensonho-admin-session");
+    if (shareAcrossTabs) {
+      sessionStorage.removeItem("ensonho-homes-search");
+      sessionStorage.setItem(`${storageKey}-signed-out`, "1");
+    }
     setSession(null);
   }
 
@@ -118,16 +136,17 @@ function useStoredSession(storageKey: string, profilePath: string, shareAcrossTa
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const session = useStoredSession("ensonho-session", "/api/v1/auth/me", true);
-  const adminSession = useStoredSession("ensonho-admin-session", "/api/v1/admin/me");
+  useEffect(() => {
+    if (!session.ready) return beginLoading();
+  }, [session.ready]);
   return <SessionContext.Provider value={session}>
-    <AdminSessionContext.Provider value={adminSession}>{children}</AdminSessionContext.Provider>
+    {children}
   </SessionContext.Provider>;
 }
 
 export function useAdminSession() {
-  const context = useContext(AdminSessionContext);
-  if (!context) throw new Error("SessionProvider is missing");
-  return context;
+  const context = useSession();
+  return { ...context, session: context.session?.canAdmin ? context.session : null };
 }
 
 export function useSession() {
